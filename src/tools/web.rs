@@ -4,6 +4,7 @@ use super::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 /// Fetch a page and strip it down to text the model can read.
 pub struct FetchUrlTool {
@@ -22,12 +23,14 @@ const MAX_TEXT_CHARS: usize = 12_000;
 
 #[async_trait]
 impl Tool for FetchUrlTool {
-    fn name(&self) -> &'static str {
-        "fetch_url"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("fetch_url")
     }
 
-    fn description(&self) -> &'static str {
-        "Fetch a public http(s) URL and return its contents as plain text, with HTML tags removed."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed(
+            "Fetch a public http(s) URL and return its contents as plain text, with HTML tags removed.",
+        )
     }
 
     fn parameters(&self) -> Value {

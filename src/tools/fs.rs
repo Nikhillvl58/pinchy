@@ -4,6 +4,7 @@ use super::{path_arg, Tool};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// How much of a file to hand back to the model.
@@ -14,12 +15,12 @@ pub struct ReadFileTool;
 
 #[async_trait]
 impl Tool for ReadFileTool {
-    fn name(&self) -> &'static str {
-        "read_file"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("read_file")
     }
 
-    fn description(&self) -> &'static str {
-        "Read a text file from the working directory. Large files are truncated."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Read a text file from the working directory. Large files are truncated.")
     }
 
     fn parameters(&self) -> Value {
@@ -54,12 +55,12 @@ pub struct WriteFileTool;
 
 #[async_trait]
 impl Tool for WriteFileTool {
-    fn name(&self) -> &'static str {
-        "write_file"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("write_file")
     }
 
-    fn description(&self) -> &'static str {
-        "Write a text file, creating parent directories. Overwrites existing files."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Write a text file, creating parent directories. Overwrites existing files.")
     }
 
     fn parameters(&self) -> Value {
@@ -109,12 +110,12 @@ pub struct ListDirTool;
 
 #[async_trait]
 impl Tool for ListDirTool {
-    fn name(&self) -> &'static str {
-        "list_dir"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("list_dir")
     }
 
-    fn description(&self) -> &'static str {
-        "List the entries of a directory. Use read_file to see file contents."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("List the entries of a directory. Use read_file to see file contents.")
     }
 
     fn parameters(&self) -> Value {

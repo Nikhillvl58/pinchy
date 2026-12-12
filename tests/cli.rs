@@ -13,7 +13,7 @@ fn registry() -> ToolRegistry {
 fn default_registry_has_the_documented_tools() {
     assert_eq!(
         registry().names(),
-        vec!["fetch_url", "list_dir", "read_file", "write_file"],
+        ["fetch_url", "list_dir", "read_file", "write_file"].map(String::from),
         "shell stays out of the default registry"
     );
 }

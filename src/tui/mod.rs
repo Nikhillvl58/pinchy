@@ -309,12 +309,16 @@ fn launch(
     let backends = backends.clone();
     let provider = provider.to_string();
     let model = model.to_string();
-    let tools = ToolRegistry::from_config(config);
     let system_prompt = config.system_prompt.clone();
     let max_iterations = config.max_iterations;
     let event_tx = event_tx.clone();
+    let owned_config = config.clone();
 
     tokio::spawn(async move {
+        // MCP servers connect inside the turn's task: their spawned
+        // processes live for the turn, and a slow server never blocks
+        // the interface.
+        let tools = ToolRegistry::from_config_with_mcp(&owned_config).await;
         let mut agent = Agent::new(
             backends,
             provider,

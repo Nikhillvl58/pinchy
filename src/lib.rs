@@ -7,6 +7,8 @@
 //! - [`llm`] — backends: Ollama, OpenAI-compatible, Anthropic
 //! - [`agent`] — the tool-use loop that drives a conversation to an answer
 //! - [`tools`] — capabilities the agent can call (filesystem, web, shell)
+//! - [`mcp`] — the MCP client: tools from external servers, over stdio
+//!   or HTTP
 //! - [`company`] — the orchestration layer: agents, tasks, budgets,
 //!   approvals and the audit log, paperclip-style
 //! - [`tui`] — the streaming terminal interface
@@ -15,6 +17,7 @@ pub mod agent;
 pub mod company;
 pub mod config;
 pub mod llm;
+pub mod mcp;
 pub mod providers;
 pub mod tools;
 pub mod tui;

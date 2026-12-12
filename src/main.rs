@@ -1,11 +1,13 @@
 //! pinchy's command line entry point.
 //!
-//! Three modes:
+//! The modes:
 //!
 //! - interactive (default): the streaming TUI
 //! - `--print "prompt"`: one shot, plain text on stdout
 //! - company commands (`hire`, `task`, `run`, `board`, …): run a team of
 //!   agents, paperclip-style, from the same binary
+//! - `mcp` and `nanolize`: tools from MCP servers, and a turn against
+//!   the nanolize server on one repository
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -15,8 +17,11 @@ use pinchy::company::ops;
 use pinchy::company::runner::{self, SharedCompany};
 use pinchy::company::{Agent as TeamAgent, AgentState, RunRecord, ToolPolicy};
 use pinchy::config::Config;
+use pinchy::config::McpServerConfig;
 use pinchy::llm::{discover_models, Backends};
+use pinchy::mcp::McpClient;
 use pinchy::providers::{CapturedModels, ModelRef, Providers};
+use pinchy::tools::ToolRegistry;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,6 +127,26 @@ enum Command {
         #[arg(long, default_value = "50")]
         lines: usize,
     },
+    /// MCP: list the configured servers and the tools they serve.
+    #[command(name = "mcp")]
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Run a turn against the nanolize MCP server on one repository.
+    Nanolize {
+        /// Repository to work on.
+        repo: PathBuf,
+        /// JSON file describing the nanolize server (e.g. examples/nanolize-mcp.json).
+        #[arg(long)]
+        server: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum McpAction {
+    /// Show each configured server, its transport, and its tools.
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -160,7 +185,13 @@ async fn main() -> Result<()> {
     let backends = build_backends(&providers)?;
 
     if let Some(command) = &cli.command {
-        return run_company_command(command, &cli, &backends).await;
+        return match command {
+            Command::Mcp { action } => run_mcp_command(action, &cli).await,
+            Command::Nanolize { repo, server } => {
+                run_nanolize(repo, server.as_deref(), &cli, &providers, &backends).await
+            }
+            other => run_company_command(other, &cli, &backends).await,
+        };
     }
 
     let mut captured = CapturedModels::load();
@@ -169,23 +200,7 @@ async fn main() -> Result<()> {
     }
 
     let config = Config::load(cli.config.as_deref())?;
-    let default_provider = cli
-        .provider
-        .clone()
-        .unwrap_or_else(|| providers.names().first().cloned().unwrap_or_default());
-    let selector = cli.model.clone().unwrap_or_else(|| config.model.clone());
-    let reference = ModelRef::parse(&selector, &default_provider, &providers.names())?;
-    let provider_config = providers.get(&reference.provider)?;
-    if provider_config.missing_api_key() {
-        bail!(
-            "provider `{}` needs an API key: set the {} environment variable",
-            reference.provider,
-            provider_config
-                .api_key_env
-                .as_deref()
-                .unwrap_or("(key variable)")
-        );
-    }
+    let reference = resolve_model(&cli, &providers, &config)?;
 
     match cli.print {
         Some(prompt) => run_once(&config, &backends, &reference, prompt).await,
@@ -224,6 +239,29 @@ async fn list_models(providers: &Providers, captured: &mut CapturedModels) -> Re
     Ok(())
 }
 
+/// Resolve the model a run targets, exactly as the interactive path
+/// does: `--model`, then the config, against the configured providers.
+fn resolve_model(cli: &Cli, providers: &Providers, config: &Config) -> Result<ModelRef> {
+    let default_provider = cli
+        .provider
+        .clone()
+        .unwrap_or_else(|| providers.names().first().cloned().unwrap_or_default());
+    let selector = cli.model.clone().unwrap_or_else(|| config.model.clone());
+    let reference = ModelRef::parse(&selector, &default_provider, &providers.names())?;
+    let provider_config = providers.get(&reference.provider)?;
+    if provider_config.missing_api_key() {
+        bail!(
+            "provider `{}` needs an API key: set the {} environment variable",
+            reference.provider,
+            provider_config
+                .api_key_env
+                .as_deref()
+                .unwrap_or("(key variable)")
+        );
+    }
+    Ok(reference)
+}
+
 /// Non-interactive mode: stream to stdout, log tool use to stderr.
 async fn run_once(
     config: &Config,
@@ -231,7 +269,7 @@ async fn run_once(
     reference: &ModelRef,
     prompt: String,
 ) -> Result<()> {
-    let tools = registry_for_config(config);
+    let tools = ToolRegistry::from_config_with_mcp(config).await;
     let mut agent = Agent::new(
         backends.clone(),
         &reference.provider,
@@ -270,16 +308,134 @@ fn print_event(event: AgentEvent) {
     }
 }
 
-/// Registry for a fresh single-agent session.
-fn registry_for_config(config: &Config) -> pinchy::tools::ToolRegistry {
-    pinchy::tools::ToolRegistry::from_config(config)
+/// `pinchy mcp list`: every configured server and the tools it serves.
+async fn run_mcp_command(action: &McpAction, cli: &Cli) -> Result<()> {
+    match action {
+        McpAction::List => {
+            let config = Config::load(cli.config.as_deref())?;
+            let servers = &config.mcp.servers;
+            if servers.is_empty() {
+                println!("no MCP servers configured — add [[mcp.servers]] to pinchy.toml");
+                return Ok(());
+            }
+            for server in servers {
+                println!("{} ({})", server.name, pinchy::mcp::transport_label(server));
+                match McpClient::connect(server).await {
+                    Ok(client) => match client.list_tools().await {
+                        Ok(tools) if tools.is_empty() => println!("  no tools"),
+                        Ok(tools) => {
+                            println!("  {} tool(s):", tools.len());
+                            for tool in &tools {
+                                println!(
+                                    "    mcp__{}__{} — {}",
+                                    server.name, tool.name, tool.description
+                                );
+                            }
+                        }
+                        Err(error) => println!("  tools/list failed: {error:#}"),
+                    },
+                    Err(error) => println!("  connection failed: {error:#}"),
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
+/// `pinchy nanolize <repo>`: connect the nanolize MCP server and run
+/// one model turn against a repository.
+async fn run_nanolize(
+    repo: &std::path::Path,
+    server_path: Option<&std::path::Path>,
+    cli: &Cli,
+    providers: &Providers,
+    backends: &Backends,
+) -> Result<()> {
+    let config = Config::load(cli.config.as_deref())?;
+    let repo = repo
+        .canonicalize()
+        .with_context(|| format!("repository {} does not exist", repo.display()))?;
+    let server = resolve_nanolize_server(&config, server_path)?;
+    println!(
+        "nanolize: server `{}` ({})",
+        server.name,
+        pinchy::mcp::transport_label(&server)
+    );
+    // Built-ins give the model eyes on the repo; the nanolize tools
+    // are the point of the command.
+    let mut tools = ToolRegistry::from_config(&config);
+    let connected = pinchy::mcp::register_server(&mut tools, &server).await?;
+    println!("nanolize: {connected} tool(s) from the server");
+
+    let reference = resolve_model(cli, providers, &config)?;
+    let mut agent = Agent::new(
+        backends.clone(),
+        &reference.provider,
+        &reference.model,
+        tools,
+        config.system_prompt.clone(),
+        config.max_iterations,
+    );
+    let answer = agent.run(nanolize_prompt(&repo), print_event).await?;
+    let _ = std::io::stdout().flush();
+    if answer.is_empty() {
+        eprintln!("model returned an empty answer");
+    }
+    Ok(())
+}
+
+/// Where the nanolize MCP server comes from, in order:
+/// 1. the JSON file passed to `--server` (e.g. examples/nanolize-mcp.json)
+/// 2. a server named `nanolize` in pinchy.toml
+/// 3. `nanolize serve` on PATH
+fn resolve_nanolize_server(
+    config: &Config,
+    explicit: Option<&std::path::Path>,
+) -> Result<McpServerConfig> {
+    if let Some(path) = explicit {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let server: McpServerConfig =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        server
+            .validate()
+            .with_context(|| format!("{} does not describe a usable MCP server", path.display()))?;
+        return Ok(server);
+    }
+    if let Some(server) = config
+        .mcp
+        .servers
+        .iter()
+        .find(|server| server.name == "nanolize")
+    {
+        return Ok(server.clone());
+    }
+    Ok(McpServerConfig {
+        name: "nanolize".to_string(),
+        command: Some("nanolize".to_string()),
+        args: vec!["serve".to_string()],
+        url: None,
+    })
+}
+
+/// The nanolize prompt: same shape every run, with the repository path
+/// the user gave.
+fn nanolize_prompt(repo: &std::path::Path) -> String {
+    format!(
+        "Analyze the repository at {path} using your tools — the nanolize tools are the ones named mcp__nanolize__*, and you pass this exact path to whichever of them needs a repository. Read files before changing them, keep edits minimal, and work through the whole repository. Then write a concise report: what you found, what you changed (or would change, listing the concrete edits), and what is risky about them.",
+        path = repo.display()
+    )
+}
 /// Every company subcommand, dispatched.
 async fn run_company_command(command: &Command, cli: &Cli, backends: &Backends) -> Result<()> {
     let shared = open_company(cli, backends).await?;
 
     match command {
+        // Dispatched in main before the company command opens; reaching
+        // them here would mean a routing bug.
+        Command::Mcp { .. } | Command::Nanolize { .. } => {
+            bail!("mcp and nanolize do not open the company")
+        }
         Command::Board => {
             let guard = shared.lock().await;
             print!("{}", board::render(&guard));

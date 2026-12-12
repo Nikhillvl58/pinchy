@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,8 @@ pub struct Config {
     pub max_iterations: usize,
     /// Which tool families the agent may use.
     pub tools: ToolsConfig,
+    /// External MCP servers whose tools join the registry.
+    pub mcp: McpConfig,
 }
 
 /// Toggles for the built-in tool families.
@@ -43,8 +45,44 @@ impl Default for Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_iterations: 12,
             tools: ToolsConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
+}
+
+/// MCP servers to connect at startup, from `[[mcp.servers]]` in
+/// `pinchy.toml`. Each server's tools land in the ToolRegistry as
+/// `mcp__<server>__<tool>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub servers: Vec<McpServerConfig>,
+}
+
+/// One MCP server: a stdio process to spawn, or an HTTP endpoint that
+/// speaks JSON-RPC over POST.
+///
+/// ```toml
+/// [[mcp.servers]]
+/// name = "nanolize"
+/// command = "nanolize"
+/// args = ["serve"]
+///
+/// [[mcp.servers]]
+/// name = "remote"
+/// url = "https://mcp.example.com/mcp"
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// Short name the tools are namespaced under (`mcp__<name>__<tool>`).
+    pub name: String,
+    /// Command to spawn for a stdio server (together with `args`).
+    pub command: Option<String>,
+    /// Arguments passed to `command`.
+    pub args: Vec<String>,
+    /// URL of a streamable-HTTP server; an alternative to `command`.
+    pub url: Option<String>,
 }
 
 impl Default for ToolsConfig {
@@ -108,7 +146,51 @@ impl Config {
             "max_iterations must be at least 1"
         );
         anyhow::ensure!(!self.model.trim().is_empty(), "model must not be empty");
+        let mut seen: Vec<&str> = Vec::new();
+        for server in &self.mcp.servers {
+            server
+                .validate()
+                .with_context(|| format!("mcp.servers entry `{}`", server.name))?;
+            anyhow::ensure!(
+                !seen.contains(&server.name.as_str()),
+                "mcp.servers has more than one entry named `{}`",
+                server.name
+            );
+            seen.push(&server.name);
+        }
         Ok(())
+    }
+}
+
+impl McpServerConfig {
+    /// Reject entries that cannot possibly work: exactly one of
+    /// `command` (a stdio server) or `url` (an HTTP server), a non-empty
+    /// name, and an http(s) URL when the url form is used.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(!self.name.trim().is_empty(), "a server needs a name");
+        match (&self.command, &self.url) {
+            (Some(_), Some(_)) => bail!(
+                "server `{}` has both `command` and `url`: pick one transport",
+                self.name
+            ),
+            (None, None) => bail!(
+                "server `{}` needs either `command` (stdio) or `url` (HTTP)",
+                self.name
+            ),
+            (Some(_), None) => Ok(()),
+            (None, Some(url)) => {
+                anyhow::ensure!(
+                    url.starts_with("http://") || url.starts_with("https://"),
+                    "url must start with http:// or https://"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether this server is reachedable over stdio or HTTP.
+    pub fn is_http(&self) -> bool {
+        self.command.is_none() && self.url.is_some()
     }
 }
 
@@ -152,6 +234,109 @@ mod tests {
     #[test]
     fn rejects_zero_iterations() {
         let config = Config::from_toml("max_iterations = 0").unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    const MCP_TOML: &str = r#"
+        [[mcp.servers]]
+        name = "nanolize"
+        command = "nanolize"
+        args = ["serve"]
+
+        [[mcp.servers]]
+        name = "remote"
+        url = "https://mcp.example.com/mcp"
+    "#;
+
+    #[test]
+    fn parses_mcp_servers_both_transports() {
+        let config = Config::from_toml(MCP_TOML).unwrap();
+        assert_eq!(config.mcp.servers.len(), 2);
+        let stdio = &config.mcp.servers[0];
+        assert_eq!(stdio.name, "nanolize");
+        assert_eq!(stdio.command.as_deref(), Some("nanolize"));
+        assert_eq!(stdio.args, vec!["serve".to_string()]);
+        assert!(!stdio.is_http());
+        let http = &config.mcp.servers[1];
+        assert_eq!(http.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert!(http.is_http());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn no_mcp_servers_by_default() {
+        assert!(Config::default().mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn rejects_a_server_with_both_transports() {
+        let config = Config::from_toml(
+            r#"
+            [[mcp.servers]]
+            name = "confused"
+            command = "server"
+            url = "https://mcp.example.com/mcp"
+            "#,
+        )
+        .unwrap();
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("both"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_server_with_no_transport() {
+        let config = Config::from_toml(
+            r#"
+            [[mcp.servers]]
+            name = "nowhere"
+            "#,
+        )
+        .unwrap();
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("either"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_server_without_a_name() {
+        let config = Config::from_toml(
+            r#"
+            [[mcp.servers]]
+            command = "server"
+            "#,
+        )
+        .unwrap();
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("name"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_server_names() {
+        let config = Config::from_toml(
+            r#"
+            [[mcp.servers]]
+            name = "twice"
+            command = "a"
+
+            [[mcp.servers]]
+            name = "twice"
+            command = "b"
+            "#,
+        )
+        .unwrap();
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("more than one"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_non_http_url() {
+        let config = Config::from_toml(
+            r#"
+            [[mcp.servers]]
+            name = "ftp"
+            url = "ftp://example.com/mcp"
+            "#,
+        )
+        .unwrap();
         assert!(config.validate().is_err());
     }
 }

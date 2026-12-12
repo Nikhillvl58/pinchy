@@ -8,6 +8,7 @@ use crate::tools::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 /// The company tools one agent may use. Every tool is scoped to
 /// `agent_id`: an agent sees the whole board but may only mutate its own
@@ -54,12 +55,14 @@ pub struct ListTasksTool {
 
 #[async_trait]
 impl Tool for ListTasksTool {
-    fn name(&self) -> &'static str {
-        "list_tasks"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("list_tasks")
     }
 
-    fn description(&self) -> &'static str {
-        "List the company's tasks (id, state, assignee, title). Your own tasks come first."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed(
+            "List the company's tasks (id, state, assignee, title). Your own tasks come first.",
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -104,12 +107,12 @@ pub struct CreateTaskTool {
 
 #[async_trait]
 impl Tool for CreateTaskTool {
-    fn name(&self) -> &'static str {
-        "create_task"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("create_task")
     }
 
-    fn description(&self) -> &'static str {
-        "Create a task for yourself or a teammate. Returns the new task id."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Create a task for yourself or a teammate. Returns the new task id.")
     }
 
     fn parameters(&self) -> Value {
@@ -156,12 +159,12 @@ pub struct CommentTaskTool {
 
 #[async_trait]
 impl Tool for CommentTaskTool {
-    fn name(&self) -> &'static str {
-        "comment_task"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("comment_task")
     }
 
-    fn description(&self) -> &'static str {
-        "Add a comment to a task. Your next run on it sees every comment."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Add a comment to a task. Your next run on it sees every comment.")
     }
 
     fn parameters(&self) -> Value {
@@ -199,12 +202,12 @@ pub struct FinishTaskTool {
 
 #[async_trait]
 impl Tool for FinishTaskTool {
-    fn name(&self) -> &'static str {
-        "finish_task"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("finish_task")
     }
 
-    fn description(&self) -> &'static str {
-        "Mark one of your tasks done and leave a closing summary."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Mark one of your tasks done and leave a closing summary.")
     }
 
     fn parameters(&self) -> Value {
@@ -251,12 +254,12 @@ pub struct CheckBudgetTool {
 
 #[async_trait]
 impl Tool for CheckBudgetTool {
-    fn name(&self) -> &'static str {
-        "check_budget"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("check_budget")
     }
 
-    fn description(&self) -> &'static str {
-        "Your monthly token budget and how much is left, so you can plan delegation."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed("Your monthly token budget and how much is left, so you can plan delegation.")
     }
 
     fn parameters(&self) -> Value {

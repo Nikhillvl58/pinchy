@@ -4,6 +4,7 @@ use super::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use tokio::process::Command;
 
 /// Run one command through the platform shell.
@@ -17,12 +18,14 @@ const MAX_OUTPUT_CHARS: usize = 8_000;
 
 #[async_trait]
 impl Tool for RunCommandTool {
-    fn name(&self) -> &'static str {
-        "run_command"
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("run_command")
     }
 
-    fn description(&self) -> &'static str {
-        "Run a shell command in the working directory and return its stdout and stderr. Use for builds, tests, git and other CLI work."
+    fn description(&self) -> Cow<'_, str> {
+        Cow::Borrowed(
+            "Run a shell command in the working directory and return its stdout and stderr. Use for builds, tests, git and other CLI work.",
+        )
     }
 
     fn parameters(&self) -> Value {

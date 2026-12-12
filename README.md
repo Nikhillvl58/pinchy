@@ -110,6 +110,64 @@ web = true
 shell = false   # opt-in: can run arbitrary commands
 ```
 
+## MCP: tools from external servers
+
+pinchy speaks [MCP](https://modelcontextprotocol.io): tools that live
+outside the binary, in their own server. Configure servers in
+`pinchy.toml` (or see [examples/nanolize-mcp.json](examples/nanolize-mcp.json))
+and every session gets their tools — named `mcp__<server>__<tool>` —
+alongside the built-ins:
+
+```toml
+[[mcp.servers]]
+name = "nanolize"
+command = "nanolize"       # spawned as a subprocess; JSON-RPC over stdio
+args = ["serve"]
+
+[[mcp.servers]]
+name = "remote"
+url = "https://mcp.example.com/mcp"   # JSON-RPC over streamable HTTP POST
+```
+
+Two transports: **stdio** (`command` + `args`, newline-delimited
+JSON-RPC 2.0) and **streamable HTTP** (`url`, one POST per request).
+Each server gets the `initialize` handshake, then its `tools/list`
+becomes tools the model can call; arguments and results flow back
+through `tools/call`. Tool output is capped like the built-ins', and a
+server's `isError` results come back as failures, not text.
+
+```console
+$ pinchy mcp list        # every configured server, its transport, its tools
+fakemcp (stdio: `python fake_mcp_server.py`)
+  1 tool(s):
+    mcp__fakemcp__repo_size — Count the repository's files and lines.
+```
+
+A server that cannot start never takes the agent down: its entry is
+reported on stderr (and as `connection failed` in `mcp list`) and the
+turn continues with the tools that did connect. Spawned servers live as
+long as the session.
+
+### nanolize
+
+With the nanolize MCP server installed (`nanolize serve` on your PATH,
+or described in a JSON file like
+[examples/nanolize-mcp.json](examples/nanolize-mcp.json)):
+
+```console
+$ pinchy mcp list                       # confirm nanolize's tools are visible
+$ pinchy nanolize ./repo                # run a turn against the server on ./repo
+$ pinchy nanolize ./repo --server my-plugin.json
+```
+
+`nanolize` locates the server in this order: the JSON file passed to
+`--server` (same shape as a `[[mcp.servers]]` entry, which is how you
+point it at a plugin launcher on any path), a server named `nanolize`
+in your `pinchy.toml`, then plain `nanolize serve` on your PATH. The
+turn gets the built-in tools plus every `mcp__nanolize__*` tool and
+ends with a report: what it found, what it changed (or would change,
+listing concrete edits), and what is risky.
+
 ## How it works
 
 ```
@@ -141,6 +199,7 @@ Module map (`src/`):
 | `tools/` | the `Tool` trait, JSON schemas, built-ins |
 | `tui/` | interactive UI (transcript, input, status) |
 | `config.rs` | TOML config with validation |
+| `mcp.rs` | the MCP client: stdio + streamable-HTTP transports, and the `mcp` / `nanolize` commands |
 
 Adding a tool means implementing one trait with four methods and
 registering it — the schema you return is what the model sees.
@@ -209,7 +268,6 @@ JSON.
 
 ## Roadmap
 
-- [ ] MCP client (tools from external servers)
 - [ ] Conversation persistence and resume
 - [ ] Per-tool approval prompts before first use
 

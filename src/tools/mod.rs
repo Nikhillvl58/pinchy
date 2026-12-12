@@ -6,6 +6,7 @@ pub mod shell;
 pub mod web;
 
 use crate::company::runner::SharedCompany;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::config::Config;
@@ -15,12 +16,16 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 /// One callable capability.
+///
+/// Names and descriptions can be owned strings so MCP servers — whose
+/// tools are only known once they answer `tools/list` — fit the same
+/// interface as the built-ins.
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Stable identifier the model calls it by.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> Cow<'_, str>;
     /// One-line description for the model.
-    fn description(&self) -> &'static str;
+    fn description(&self) -> Cow<'_, str>;
     /// JSON schema for the arguments object.
     fn parameters(&self) -> Value;
     /// Run the tool. Errors become `error: …` tool messages.
@@ -51,6 +56,17 @@ impl ToolRegistry {
         registry
     }
 
+    /// The config's built-in tools plus the tools every configured MCP
+    /// server advertises (`mcp__<server>__<tool>`).
+    ///
+    /// Servers that fail to start are reported on stderr and skipped,
+    /// so one bad entry cannot take the whole agent down.
+    pub async fn from_config_with_mcp(config: &Config) -> Self {
+        let mut registry = Self::from_config(config);
+        crate::mcp::register_servers(&mut registry, &config.mcp).await;
+        registry
+    }
+
     /// Register a tool (used by `from_config` and by embedders).
     pub fn register(&mut self, tool: Box<dyn Tool>) {
         self.tools.push(tool);
@@ -60,7 +76,7 @@ impl ToolRegistry {
     pub fn builtins_for(policy: &crate::company::ToolPolicy) -> Vec<Box<dyn Tool>> {
         let mut tools: Vec<Box<dyn Tool>> = Vec::new();
         let add = |tool: Box<dyn Tool>, tools: &mut Vec<Box<dyn Tool>>| {
-            if policy.allows(tool.name()) {
+            if policy.allows(tool.name().as_ref()) {
                 tools.push(tool);
             }
         };
@@ -107,8 +123,12 @@ impl ToolRegistry {
     }
 
     /// The registered tool names, sorted.
-    pub fn names(&self) -> Vec<&'static str> {
-        let mut names: Vec<_> = self.tools.iter().map(|tool| tool.name()).collect();
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().into_owned())
+            .collect();
         names.sort_unstable();
         names
     }
@@ -118,7 +138,7 @@ impl ToolRegistry {
         let tool = self
             .tools
             .iter()
-            .find(|tool| tool.name() == name)
+            .find(|tool| tool.name().as_ref() == name)
             .with_context(|| format!("tool `{name}` is not available"))?;
         tool.call(arguments)
             .await
