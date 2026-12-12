@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
 
 /// How much of a file to hand back to the model.
 const MAX_READ_BYTES: usize = 12_000;
@@ -92,11 +91,9 @@ impl Tool for WriteFileTool {
                 .await
                 .with_context(|| format!("creating directory {}", parent.display()))?;
         }
-        let mut handle = tokio::fs::File::create(&path)
-            .await
-            .with_context(|| format!("creating {}", path.display()))?;
-        handle
-            .write_all(content.as_bytes())
+        // One-shot write: create, write and close in one call, so the
+        // bytes are on disk before we report success.
+        tokio::fs::write(&path, content.as_bytes())
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(format!(
