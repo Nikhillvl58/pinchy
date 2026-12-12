@@ -60,6 +60,39 @@ That's it — the defaults (`http://localhost:11434`, `qwen2.5-coder:7b`)
 apply when no config file exists. Other tested models: `llama3.1:8b`,
 `qwen3:8b`, `mistral:7b`.
 
+## Any model provider, from JSON
+
+Point pinchy at any model with a `providers.json` (looked up in `.`, your
+config dir, or passed with `--providers`; copy `examples/providers.json`):
+
+```json
+{
+  "providers": {
+    "ollama": { "kind": "ollama", "base_url": "http://localhost:11434" },
+    "groq":   { "kind": "openai", "base_url": "https://api.groq.com/openai/v1",
+                "api_key_env": "GROQ_API_KEY" },
+    "claude": { "kind": "anthropic", "api_key_env": "ANTHROPIC_API_KEY" }
+  }
+}
+```
+
+Three dialects ship in the box: **ollama**, **openai** (OpenAI, Groq,
+OpenRouter, DeepSeek, xAI, llama.cpp, LM Studio, vLLM — anything that
+speaks `/chat/completions`), and **anthropic** (`/v1/messages`). API keys
+come from environment variables, never the file.
+
+```console
+$ pinchy --models                        # ask each provider what it serves
+$ pinchy --model groq:llama-3.3-70b-versatile
+$ pinchy --provider claude -p "review this repo"
+```
+
+`pinchy --models` also **captures** what each provider serves into
+`~/.pinchy/models-captured.json`, so bare tags like
+`qwen2.5-coder:7b` stay on your default provider and every model you've
+used stays selectable with tab-completable `provider:model` strings. In
+the TUI, `/model provider:model` switches live.
+
 ## Configuration
 
 Optional `pinchy.toml` (looked up in `.` then your config dir, or pass
@@ -125,12 +158,60 @@ registering it — the schema you return is what the model sees.
   directory and run with your permissions — same reach as you in a
   terminal. Path containment beyond that is on the roadmap.
 
+## Running a team: the company
+
+pinchy isn't limited to one agent. The `company` subcommands give you
+paperclip's control plane — org chart, tasks, budgets, approvals, audit
+log — in the same binary:
+
+```console
+$ pinchy hire eng --title Engineer --model ollama:qwen2.5-coder:7b --budget 100000
+hired eng — pending approval: `pinchy approve eng`
+$ pinchy approve eng
+
+$ pinchy task new "Write the README section" --brief "Explain the company commands" --assignee eng
+created T-1
+$ pinchy run                       # dispatch the next admitted task
+[tool] read_file {"path":"Cargo.toml"}
+done: R-1 by eng (325 tokens) — Task T-1 is finished…
+
+$ pinchy board                     # what's happening, what needs you
+# default — company board
+spend: 325 tokens this month (no company cap)
+## Agents
+  eng   ready   ollama:qwen2.5-coder:7b  spend 325, 99675/100000 left
+## Tasks
+  T-1   done    eng   Write the README section  last run ok: Task T-1 is finished…
+```
+
+What's in the box:
+
+- **Agents** with a persona, `provider:model`, a tool policy
+  (`--tools all|"only a,b"|"except a,b"`), a monthly token budget, and a
+  place in the org chart (`--reports-to`)
+- **Lifecycle**: hires land `pending approval` — `pinchy approve` /
+  `reject`, then `pause`, `resume`, `fire`. Only ready agents work.
+- **Admission control**: a run starts only when the assignee is ready,
+  the task can move, and both the agent's and the company's monthly
+  budgets have headroom
+- **Tasks** with assignees, comments (they ride into the next run), and
+  a bounded run history with tokens and a summary per run
+- **Coordination tools** the agents themselves get: `list_tasks`,
+  `create_task`, `comment_task`, `finish_task`, `check_budget` — so a
+  manager agent can decompose work, not just do it
+- **Audit log** (`pinchy log`): every hire, approval, transition, task,
+  run and refusal, as JSONL
+
+Everything persists as `company.json` plus `events.jsonl` in the company
+directory (`--company`, default `~/.pinchy/companies/default`), so the
+board survives between runs and can be read by anything else that reads
+JSON.
+
 ## Roadmap
 
 - [ ] MCP client (tools from external servers)
 - [ ] Conversation persistence and resume
 - [ ] Per-tool approval prompts before first use
-- [ ] Session costs (tokens in/out) in the status bar
 
 ## Development
 

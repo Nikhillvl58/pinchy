@@ -1,16 +1,21 @@
 //! pinchy — a small, fast AI coding agent that lives in your terminal.
 //!
-//! The crate is split into four parts:
+//! The crate is split into five parts:
 //!
 //! - [`config`] — user configuration (model, endpoint, enabled tools)
+//! - [`providers`] — any model provider via JSON, with model capture
+//! - [`llm`] — backends: Ollama, OpenAI-compatible, Anthropic
 //! - [`agent`] — the tool-use loop that drives a conversation to an answer
-//! - [`llm`] — model backends (Ollama today; the trait allows more)
 //! - [`tools`] — capabilities the agent can call (filesystem, web, shell)
+//! - [`company`] — the orchestration layer: agents, tasks, budgets,
+//!   approvals and the audit log, paperclip-style
 //! - [`tui`] — the streaming terminal interface
 
 pub mod agent;
+pub mod company;
 pub mod config;
 pub mod llm;
+pub mod providers;
 pub mod tools;
 pub mod tui;
 

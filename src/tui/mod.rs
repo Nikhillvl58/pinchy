@@ -8,7 +8,8 @@ pub mod ui;
 
 use crate::agent::{Agent, AgentEvent};
 use crate::config::Config;
-use crate::llm::ollama::OllamaClient;
+use crate::llm::Backends;
+use crate::providers::ModelRef;
 use crate::tools::ToolRegistry;
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyModifiers};
@@ -43,7 +44,8 @@ impl Entry {
 
 /// Interactive application state.
 pub struct App {
-    pub model: String,
+    /// `provider:model` currently in use, shown in the status bar.
+    pub target: String,
     pub input: String,
     pub cursor: usize,
     pub entries: Vec<Entry>,
@@ -58,9 +60,9 @@ pub struct App {
 }
 
 impl App {
-    fn new(model: String) -> Self {
+    fn new(target: String) -> Self {
         Self {
-            model,
+            target,
             input: String::new(),
             cursor: 0,
             entries: vec![Entry::new(
@@ -120,7 +122,7 @@ impl App {
                 self.pending_tool = None;
                 self.status = "thinking".to_string();
             }
-            AgentEvent::Done { content } => {
+            AgentEvent::Done { content, .. } => {
                 let streamed = self.streaming.take().unwrap_or_default();
                 let text = if !streamed.is_empty() {
                     streamed
@@ -154,7 +156,7 @@ impl Drop for TerminalGuard {
 }
 
 /// Run the interactive agent.
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(config: Config, backends: Backends, reference: ModelRef) -> Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     let _guard = TerminalGuard;
     crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
@@ -163,8 +165,9 @@ pub async fn run(config: Config) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let model = config.model.clone();
-    let mut app = App::new(model);
+    let mut app = App::new(reference.to_string());
+    let mut provider = reference.provider.clone();
+    let mut model = reference.model.clone();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     let mut keys = EventStream::new();
 
@@ -174,7 +177,16 @@ pub async fn run(config: Config) -> Result<()> {
         tokio::select! {
             maybe_key = keys.next() => {
                 match maybe_key {
-                    Some(Ok(Event::Key(key))) => handle_key(&mut app, key.code, key.modifiers, &event_tx, &config),
+                    Some(Ok(Event::Key(key))) => handle_key(
+                &mut app,
+                key.code,
+                key.modifiers,
+                &event_tx,
+                &config,
+                &backends,
+                &mut provider,
+                &mut model,
+            ),
                     Some(Ok(_)) => {}
                     Some(Err(error)) => {
                         app.status = format!("input error: {error}");
@@ -198,12 +210,16 @@ pub async fn run(config: Config) -> Result<()> {
 }
 
 /// Map a key press to an action.
+#[allow(clippy::too_many_arguments)]
 fn handle_key(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,
     event_tx: &UnboundedSender<AgentEvent>,
     config: &Config,
+    backends: &Backends,
+    provider: &mut String,
+    model: &mut String,
 ) {
     match code {
         KeyCode::Esc => app.should_quit = true,
@@ -214,8 +230,30 @@ fn handle_key(
             app.follow = true;
         }
         KeyCode::Enter => {
+            if app.input.starts_with("/model") {
+                // /model provider:model — switch without leaving the TUI.
+                let requested = app.input.trim_start_matches("/model").trim().to_string();
+                app.input.clear();
+                app.cursor = 0;
+                match requested.split_once(':') {
+                    Some((new_provider, new_model))
+                        if !new_provider.is_empty() && !new_model.is_empty() =>
+                    {
+                        if backends.for_provider(new_provider).is_ok() {
+                            *provider = new_provider.to_string();
+                            *model = new_model.to_string();
+                            app.target = format!("{provider}:{model}");
+                            app.status = format!("switched to {}", app.target);
+                        } else {
+                            app.status = format!("unknown provider `{new_provider}`");
+                        }
+                    }
+                    _ => app.status = "usage: /model provider:model".to_string(),
+                }
+                return;
+            }
             if let Some(prompt) = app.submit() {
-                launch(app, event_tx, config, prompt);
+                launch(app, event_tx, config, backends, provider, model, prompt);
             }
         }
         KeyCode::Backspace => {
@@ -254,19 +292,37 @@ fn handle_key(
 }
 
 /// Start a turn in the background.
-fn launch(app: &mut App, event_tx: &UnboundedSender<AgentEvent>, config: &Config, prompt: String) {
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    app: &mut App,
+    event_tx: &UnboundedSender<AgentEvent>,
+    config: &Config,
+    backends: &Backends,
+    provider: &str,
+    model: &str,
+    prompt: String,
+) {
     app.busy = true;
     app.status = "thinking".to_string();
     app.follow = true;
 
-    let client = OllamaClient::new(&config.endpoint, &config.model);
+    let backends = backends.clone();
+    let provider = provider.to_string();
+    let model = model.to_string();
     let tools = ToolRegistry::from_config(config);
     let system_prompt = config.system_prompt.clone();
     let max_iterations = config.max_iterations;
     let event_tx = event_tx.clone();
 
     tokio::spawn(async move {
-        let mut agent = Agent::new(client, tools, system_prompt, max_iterations);
+        let mut agent = Agent::new(
+            backends,
+            provider,
+            model,
+            tools,
+            system_prompt,
+            max_iterations,
+        );
         if let Err(error) = agent
             .run(prompt, |event| {
                 let _ = event_tx.send(event);

@@ -123,7 +123,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
                 .bg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(" {} ", app.model)),
+        Span::raw(format!(" {} ", app.target)),
         Span::styled(
             format!(" {} ", app.status),
             Style::default().fg(status_color(app)),

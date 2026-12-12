@@ -5,8 +5,9 @@
 //! the `message` payload, though some models stream `arguments` as a
 //! string in fragments, which we stitch back together here.
 
-use crate::agent::message::{FunctionCall, Message, ToolCall};
-use crate::llm::ChatClient;
+use crate::agent::message::{FunctionCall, ToolCall};
+use crate::llm::{ChatClient, ChatRequest, ChatResponse, Usage};
+use crate::providers::ProviderConfig;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -19,6 +20,7 @@ pub struct OllamaClient {
     http: reqwest::Client,
     endpoint: String,
     model: String,
+    api_key: Option<String>,
 }
 
 /// The slice of an NDJSON line we care about.
@@ -30,6 +32,10 @@ struct ChatChunk {
     done: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    prompt_eval_count: Option<u32>,
+    #[serde(default)]
+    eval_count: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,7 +50,6 @@ struct ChunkMessage {
 #[derive(Default)]
 struct ToolCallAccumulator {
     slots: Vec<Option<ToolCall>>,
-    /// String fragments seen so far per slot.
     partial: Vec<String>,
 }
 
@@ -56,6 +61,7 @@ impl ToolCallAccumulator {
         }
         if self.slots[index].is_none() {
             self.slots[index] = Some(ToolCall {
+                id: None,
                 function: FunctionCall {
                     name: name.to_string(),
                     arguments: Value::Null,
@@ -67,16 +73,13 @@ impl ToolCallAccumulator {
             function.name = name.to_string();
         }
         match arguments {
-            // Fragments of a JSON string streamed across chunks.
             Value::String(fragment) => match &mut function.arguments {
                 Value::String(existing) => existing.push_str(fragment),
-                // Null so far: start the fragment buffer here.
                 _ => {
                     self.partial[index].push_str(fragment);
                     function.arguments = Value::String(self.partial[index].clone());
                 }
             },
-            // A complete object: keep the first one we see.
             other => {
                 if function.arguments.is_null() {
                     function.arguments = other.clone();
@@ -91,72 +94,76 @@ impl ToolCallAccumulator {
 }
 
 impl OllamaClient {
-    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(endpoint: &str, api_key: Option<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(600))
                 .build()
                 .expect("reqwest client builds"),
-            endpoint: endpoint.into().trim_end_matches('/').to_string(),
-            model: model.into(),
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            // The model travels with each request; this client is per-provider.
+            model: String::new(),
+            api_key,
         }
     }
 
-    /// The model tag this client talks to.
+    /// Which model this client asks for by default.
     pub fn model(&self) -> &str {
         &self.model
     }
+}
 
-    /// List the models the server knows about (`/api/tags`).
-    pub async fn list_models(&self) -> Result<Vec<String>> {
-        let url = format!("{}/api/tags", self.endpoint);
-        let body: Value = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?
-            .error_for_status()
-            .with_context(|| format!("GET {url} returned an error"))?
-            .json()
-            .await
-            .context("decoding /api/tags body")?;
-        Ok(body
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|models| {
-                models
-                    .iter()
-                    .filter_map(|model| model.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default())
+/// Ask an Ollama server for its models.
+pub async fn list_models(config: &ProviderConfig) -> Result<Vec<String>> {
+    let url = format!("{}/api/tags", config.base_url.trim_end_matches('/'));
+    let mut request = reqwest::Client::new().get(&url);
+    if let Some(key) = config.api_key() {
+        request = request.bearer_auth(key);
     }
+    let body: Value = request
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?
+        .error_for_status()
+        .with_context(|| format!("GET {url} returned an error"))?
+        .json()
+        .await
+        .context("decoding /api/tags body")?;
+    Ok(body
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| model.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 #[async_trait::async_trait]
 impl ChatClient for OllamaClient {
-    async fn chat_stream(
+    async fn chat(
         &self,
-        messages: &[Message],
-        tools: &[Value],
+        request: &ChatRequest,
         on_event: &mut (dyn FnMut(crate::agent::AgentEvent) + Send),
-    ) -> Result<Message> {
+    ) -> Result<ChatResponse> {
         let url = format!("{}/api/chat", self.endpoint);
         let mut body = json!({
-            "model": self.model,
-            "messages": messages,
+            "model": request.model,
+            "messages": request.messages,
             "stream": true,
         });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools);
         }
 
-        let response = self
-            .http
-            .post(&url)
-            .json(&body)
+        let mut http = self.http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        let response = http
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -168,12 +175,12 @@ impl ChatClient for OllamaClient {
         let mut buffer: Vec<u8> = Vec::new();
         let mut content = String::new();
         let mut calls = ToolCallAccumulator::default();
+        let mut usage = Usage::default();
         let mut saw_done = false;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading model stream")?;
             buffer.extend_from_slice(&chunk);
-            // Consume every complete line currently buffered.
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=position).collect();
                 let line = String::from_utf8_lossy(&line);
@@ -183,7 +190,6 @@ impl ChatClient for OllamaClient {
                 }
                 let parsed: ChatChunk = match serde_json::from_str(line) {
                     Ok(parsed) => parsed,
-                    // Tolerate a truncated final line; the loop ends on `done`.
                     Err(_) => continue,
                 };
                 if let Some(error) = parsed.error {
@@ -196,6 +202,12 @@ impl ChatClient for OllamaClient {
                     ));
                 }
                 collect_tool_calls(&parsed.message.tool_calls, &mut calls);
+                if let Some(count) = parsed.prompt_eval_count {
+                    usage.prompt_tokens = count;
+                }
+                if let Some(count) = parsed.eval_count {
+                    usage.completion_tokens = count;
+                }
                 if parsed.done {
                     saw_done = true;
                 }
@@ -207,11 +219,10 @@ impl ChatClient for OllamaClient {
             anyhow::bail!("model stream ended without any content");
         }
 
-        Ok(Message {
-            role: crate::agent::message::Role::Assistant,
+        Ok(ChatResponse {
             content,
-            tool_name: None,
             tool_calls,
+            usage,
         })
     }
 }
@@ -229,6 +240,17 @@ fn collect_tool_calls(raw: &[Value], accumulator: &mut ToolCallAccumulator) {
         let arguments = function.get("arguments").cloned().unwrap_or(Value::Null);
         accumulator.push(position, name, &arguments);
     }
+}
+
+/// Split an SSE payload (`data: {...}` lines) into its JSON lines,
+/// dropping the terminating `data: [DONE]`.
+pub fn sse_data_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "[DONE]")
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -268,7 +290,7 @@ mod tests {
         assert_eq!(calls[0].function.name, "read_file");
         assert_eq!(
             calls[0].function.arguments_object()["path"],
-            json!("Cargo.toml")
+            serde_json::json!("Cargo.toml")
         );
     }
 
@@ -287,6 +309,16 @@ mod tests {
                 .expect("arguments stay a string until parsed"),
         )
         .unwrap();
-        assert_eq!(args["path"], json!("a.txt"));
+        assert_eq!(args["path"], serde_json::json!("a.txt"));
+    }
+
+    #[test]
+    fn reads_usage_counts() {
+        let chunk: ChatChunk = serde_json::from_str(
+            r#"{"message":{"content":""},"prompt_eval_count":41,"eval_count":17,"done":true}"#,
+        )
+        .unwrap();
+        assert_eq!(chunk.prompt_eval_count, Some(41));
+        assert_eq!(chunk.eval_count, Some(17));
     }
 }

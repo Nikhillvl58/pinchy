@@ -1,0 +1,38 @@
+{
+  "providers": {
+    "ollama": {
+      "kind": "ollama",
+      "base_url": "http://localhost:11434",
+      "models": []
+    },
+    "openai": {
+      "kind": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "models": ["gpt-5.2", "gpt-5.2-mini"]
+    },
+    "groq": {
+      "kind": "openai",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "models": ["llama-3.3-70b-versatile", "qwen-2.5-coder-32b"]
+    },
+    "deepseek": {
+      "kind": "openai",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "models": ["deepseek-chat"]
+    },
+    "claude": {
+      "kind": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "models": ["claude-sonnet-4-5", "claude-haiku-4-5"]
+    },
+    "local": {
+      "kind": "openai",
+      "base_url": "http://localhost:1234/v1",
+      "models": []
+    }
+  }
+}

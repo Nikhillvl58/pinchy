@@ -5,6 +5,9 @@ pub mod fs;
 pub mod shell;
 pub mod web;
 
+use crate::company::runner::SharedCompany;
+use std::sync::Arc;
+
 use crate::config::Config;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -51,6 +54,39 @@ impl ToolRegistry {
     /// Register a tool (used by `from_config` and by embedders).
     pub fn register(&mut self, tool: Box<dyn Tool>) {
         self.tools.push(tool);
+    }
+
+    /// The built-in tools an agent policy allows.
+    pub fn builtins_for(policy: &crate::company::ToolPolicy) -> Vec<Box<dyn Tool>> {
+        let mut tools: Vec<Box<dyn Tool>> = Vec::new();
+        let add = |tool: Box<dyn Tool>, tools: &mut Vec<Box<dyn Tool>>| {
+            if policy.allows(tool.name()) {
+                tools.push(tool);
+            }
+        };
+        add(Box::new(fs::ReadFileTool), &mut tools);
+        add(Box::new(fs::WriteFileTool), &mut tools);
+        add(Box::new(fs::ListDirTool), &mut tools);
+        add(Box::<web::FetchUrlTool>::default(), &mut tools);
+        add(Box::new(shell::RunCommandTool), &mut tools);
+        tools
+    }
+
+    /// The company-coordination tools one agent may use.
+    pub fn company_tools(
+        company: SharedCompany,
+        agent_id: &str,
+        budget_tokens: Option<u64>,
+    ) -> Self {
+        let mut registry = Self::default();
+        for tool in crate::company::tools::CompanyTools::registry(
+            Arc::clone(&company),
+            agent_id,
+            budget_tokens,
+        ) {
+            registry.register(tool);
+        }
+        registry
     }
 
     /// Ollama-shaped `tools` payload.

@@ -1,4 +1,6 @@
-//! Conversation messages in the shape Ollama's `/api/chat` expects.
+//! Conversation messages. The wire shape is Ollama-compatible, with
+//! the extra fields OpenAI-style providers need (tool-call ids) kept
+//! optional so they serialise away for backends that don't use them.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,20 @@ pub enum Role {
 /// A single tool invocation requested by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// Provider-assigned id (OpenAI-style). Synthesized when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub function: FunctionCall,
+}
+
+impl ToolCall {
+    /// This call's id, synthesizing a stable one when the model didn't
+    /// send one (Ollama doesn't).
+    pub fn call_id(&self) -> String {
+        self.id
+            .clone()
+            .unwrap_or_else(|| format!("call_{}", self.function.name))
+    }
 }
 
 /// The function name plus the (possibly streamed) arguments.
@@ -49,6 +64,9 @@ pub struct Message {
     /// Set on `role: "tool"` messages so the model knows which call this answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Which assistant tool call a `role: "tool"` message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Set on `role: "assistant"` messages that request tool calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -60,6 +78,7 @@ impl Message {
             role: Role::System,
             content: content.into(),
             tool_name: None,
+            tool_call_id: None,
             tool_calls: Vec::new(),
         }
     }
@@ -69,16 +88,18 @@ impl Message {
             role: Role::User,
             content: content.into(),
             tool_name: None,
+            tool_call_id: None,
             tool_calls: Vec::new(),
         }
     }
 
     /// A tool's result, tagged with the call it answers.
-    pub fn tool_result(name: &str, content: impl Into<String>) -> Self {
+    pub fn tool_result(call: &ToolCall, content: impl Into<String>) -> Self {
         Self {
             role: Role::Tool,
             content: content.into(),
-            tool_name: Some(name.to_string()),
+            tool_name: Some(call.function.name.clone()),
+            tool_call_id: Some(call.call_id()),
             tool_calls: Vec::new(),
         }
     }
@@ -145,12 +166,40 @@ mod tests {
         );
     }
 
+    fn tool_call(name: &str) -> ToolCall {
+        ToolCall {
+            id: Some("call_abc".to_string()),
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: serde_json::json!({"path": "Cargo.toml"}),
+            },
+        }
+    }
+
+    #[test]
+    fn parses_and_synthesizes_call_ids() {
+        let with_id: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "call_xyz",
+            "function": {"name": "read_file", "arguments": {}}
+        }))
+        .unwrap();
+        assert_eq!(with_id.call_id(), "call_xyz");
+        assert_eq!(tool_call("read_file").call_id(), "call_abc");
+        // No id at all: synthesized from the function name, stable per call.
+        let without: ToolCall = serde_json::from_value(serde_json::json!({
+            "function": {"name": "list_dir", "arguments": {}}
+        }))
+        .unwrap();
+        assert_eq!(without.call_id(), "call_list_dir");
+    }
+
     #[test]
     fn round_trips_tool_result() {
-        let message = Message::tool_result("read_file", "file contents here");
+        let message = Message::tool_result(&tool_call("read_file"), "file contents here");
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["role"], serde_json::json!("tool"));
         assert_eq!(json["tool_name"], serde_json::json!("read_file"));
+        assert_eq!(json["tool_call_id"], serde_json::json!("call_abc"));
         let back: Message = serde_json::from_value(json).unwrap();
         assert_eq!(back.content, "file contents here");
     }

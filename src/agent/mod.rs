@@ -3,12 +3,12 @@
 
 pub mod message;
 
-use crate::llm::ollama::OllamaClient;
-use crate::llm::ChatClient;
+use crate::llm::{Backends, ChatRequest, ChatResponse, Usage};
 use crate::tools::ToolRegistry;
 use anyhow::{Context, Result};
 use message::{Message, ToolCall};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Something happened while the agent works. The TUI renders these; the
 /// one-shot printer writes them to stdout/stderr.
@@ -25,32 +25,40 @@ pub enum AgentEvent {
         preview: String,
     },
     /// The turn finished; `content` is the final answer.
-    Done { content: String },
+    Done { content: String, usage: Usage },
     /// The turn failed; the string is the error chain.
     Failed(String),
 }
 
-/// A single agent session: model client, tools, and conversation state.
+/// A single agent session: model target, tools, and conversation state.
 pub struct Agent {
-    client: OllamaClient,
+    backends: Backends,
+    provider: String,
+    model: String,
     tools: ToolRegistry,
     messages: Vec<Message>,
     max_iterations: usize,
+    last_usage: Usage,
 }
 
 impl Agent {
     /// Create an agent seeded with a system prompt.
     pub fn new(
-        client: OllamaClient,
+        backends: Backends,
+        provider: impl Into<String>,
+        model: impl Into<String>,
         tools: ToolRegistry,
         system_prompt: impl Into<String>,
         max_iterations: usize,
     ) -> Self {
         Self {
-            client,
+            backends,
+            provider: provider.into(),
+            model: model.into(),
             tools,
             messages: vec![Message::system(system_prompt)],
             max_iterations,
+            last_usage: Usage::default(),
         }
     }
 
@@ -62,32 +70,52 @@ impl Agent {
         F: FnMut(AgentEvent) + Send,
     {
         self.messages.push(Message::user(prompt));
+        self.last_usage = Usage::default();
 
         for iteration in 0..self.max_iterations {
-            let schemas = self.tools.schemas();
-            let assistant = self
-                .client
-                .chat_stream(&self.messages, &schemas, &mut |event| on_event(event))
+            let client = self.backends.for_provider(&self.provider)?;
+            let request = ChatRequest {
+                model: self.model.clone(),
+                messages: self.messages.clone(),
+                tools: self.tools.schemas(),
+            };
+            let assistant: ChatResponse = client
+                .chat(&request, &mut |event| on_event(event))
                 .await
                 .with_context(|| format!("model call {iteration} failed"))?;
+            self.last_usage.prompt_tokens += assistant.usage.prompt_tokens;
+            self.last_usage.completion_tokens += assistant.usage.completion_tokens;
 
             if assistant.tool_calls.is_empty() {
-                let content = assistant.content.clone();
-                self.messages.push(assistant);
+                let content = assistant.content;
+                self.messages.push(Message {
+                    role: message::Role::Assistant,
+                    content: content.clone(),
+                    tool_name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                });
                 on_event(AgentEvent::Done {
                     content: content.clone(),
+                    usage: self.last_usage,
                 });
                 return Ok(content);
             }
 
             let calls = assistant.tool_calls.clone();
-            self.messages.push(assistant);
+            self.messages.push(Message {
+                role: message::Role::Assistant,
+                content: assistant.content.clone(),
+                tool_name: None,
+                tool_call_id: None,
+                tool_calls: calls.clone(),
+            });
 
             for call in &calls {
                 let result = self.execute_call(call, &mut on_event).await;
                 self.messages.push(Message::tool_result(
-                    &call.function.name,
-                    result.unwrap_or_else(|err| format!("error: {err}")),
+                    call,
+                    result.unwrap_or_else(|err| err.to_string()),
                 ));
             }
         }
@@ -129,7 +157,26 @@ impl Agent {
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
+
+    /// Tokens consumed across every call in this agent's lifetime.
+    pub fn usage(&self) -> Usage {
+        self.last_usage
+    }
+
+    /// Swap the model this agent talks to (provider and/or model).
+    pub fn set_target(&mut self, provider: impl Into<String>, model: impl Into<String>) {
+        self.provider = provider.into();
+        self.model = model.into();
+    }
+
+    /// The `provider:model` this agent is aimed at.
+    pub fn target(&self) -> String {
+        format!("{}:{}", self.provider, self.model)
+    }
 }
+
+/// Share a registry between the company runner and its agents.
+pub type SharedRegistry = Arc<ToolRegistry>;
 
 /// One-line JSON for display in the event stream.
 fn compact_json(value: &Value) -> String {
@@ -165,7 +212,7 @@ mod tests {
 
         let long = "x".repeat(500);
         let shown = preview(&long);
-        assert!(shown.len() <= 161);
+        assert!(shown.len() <= 160);
         assert!(shown.ends_with('…'));
     }
 
@@ -177,13 +224,32 @@ mod tests {
 
     #[test]
     fn conversation_starts_with_system_prompt() {
-        // Agent::new needs a client; construct it against the default endpoint
-        // but never touch the network in this test.
-        let client = OllamaClient::new("http://localhost:11434", "test-model");
-        let agent = Agent::new(client, ToolRegistry::default(), "be helpful", 3);
+        let agent = Agent::new(
+            Backends::empty(),
+            "ollama",
+            "test-model",
+            ToolRegistry::default(),
+            "be helpful",
+            3,
+        );
         let messages = agent.messages();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, message::Role::System);
         assert_eq!(messages[0].content, "be helpful");
+        assert_eq!(agent.target(), "ollama:test-model");
+    }
+
+    #[test]
+    fn target_can_be_swapped() {
+        let mut agent = Agent::new(
+            Backends::empty(),
+            "ollama",
+            "a",
+            ToolRegistry::default(),
+            "system",
+            1,
+        );
+        agent.set_target("groq", "llama-3.3-70b-versatile");
+        assert_eq!(agent.target(), "groq:llama-3.3-70b-versatile");
     }
 }
