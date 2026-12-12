@@ -6,12 +6,14 @@
 //! a `user` message. This adapter translates both directions.
 
 use crate::agent::message::{FunctionCall, Role, ToolCall};
-use crate::llm::{ChatClient, ChatRequest, ChatResponse, Usage};
+use crate::agent::AgentEvent;
+use crate::llm::{http_error_for_status, ChatClient, ChatRequest, ChatResponse, Usage};
 use crate::providers::ProviderConfig;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Client for the Anthropic Messages API (any model per request).
@@ -154,6 +156,9 @@ struct StreamEvent {
     message: Option<Value>,
     #[serde(default)]
     usage: Option<Value>,
+    /// Present on `error` events, at the top level of the event.
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 /// A tool_use block being streamed in.
@@ -161,7 +166,159 @@ struct StreamEvent {
 struct ToolUseBlock {
     id: String,
     name: String,
+    /// The `input` object from `content_block_start`, for servers that
+    /// send the arguments whole instead of streaming fragments.
+    input: Value,
+    /// Concatenated `input_json_delta` fragments.
     input_json: String,
+}
+
+/// The assistant turn, assembled from a stream of Anthropic events.
+#[derive(Default)]
+struct StreamedTurn {
+    content: String,
+    usage: Usage,
+    /// tool_use blocks, keyed by their content-block index.
+    blocks: BTreeMap<usize, ToolUseBlock>,
+    /// Events that decoded as JSON, so an empty stream is distinguishable
+    /// from a turn that simply had nothing to say.
+    events: usize,
+}
+
+impl StreamedTurn {
+    /// Fold one line of the stream into the turn. Non-`data:` lines
+    /// (the `event:` half of a frame, blank separators) are skipped.
+    fn push_line(
+        &mut self,
+        line: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<()> {
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let Ok(event) = serde_json::from_str::<StreamEvent>(data.trim()) else {
+            return Ok(());
+        };
+        self.events += 1;
+        match event.r#type.as_str() {
+            "content_block_start" => {
+                let Some(block) = event.content_block.as_ref() else {
+                    return Ok(());
+                };
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    return Ok(());
+                }
+                let index = event.index.unwrap_or(self.blocks.len());
+                let entry = self.blocks.entry(index).or_default();
+                entry.id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                entry.name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(input) = block.get("input") {
+                    if !input.is_null() {
+                        entry.input = input.clone();
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = &event.delta {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                self.content.push_str(text);
+                                on_event(AgentEvent::Token(text.to_string()));
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(fragment) =
+                                delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                let index = event.index.unwrap_or(0);
+                                self.blocks
+                                    .entry(index)
+                                    .or_default()
+                                    .input_json
+                                    .push_str(fragment);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_start" => {
+                if let Some(input) = event
+                    .message
+                    .as_ref()
+                    .and_then(|message| message.get("usage"))
+                    .and_then(|usage| usage.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.prompt_tokens = input as u32;
+                }
+            }
+            "message_delta" => {
+                if let Some(output) = event
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.completion_tokens = output as u32;
+                }
+            }
+            "error" => {
+                let message = event
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| event.error.as_ref().and_then(Value::as_str))
+                    .unwrap_or("unknown error");
+                anyhow::bail!("model reported an error: {message}");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The finished turn. A stream that carried nothing at all is an
+    /// error, not a silent empty answer.
+    fn finish(self) -> Result<ChatResponse> {
+        if self.events == 0 && self.content.is_empty() && self.blocks.is_empty() {
+            anyhow::bail!("model stream ended without any content");
+        }
+        let tool_calls = self
+            .blocks
+            .into_iter()
+            .filter(|(_, block)| !block.name.is_empty())
+            .map(|(_, block)| {
+                // Streamed fragments win; a whole `input` object is the
+                // fallback for servers that never send any.
+                let arguments = serde_json::from_str::<Value>(&block.input_json)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or(block.input);
+                ToolCall {
+                    id: Some(block.id),
+                    function: FunctionCall {
+                        name: block.name,
+                        arguments,
+                    },
+                }
+            })
+            .collect();
+        Ok(ChatResponse {
+            content: self.content,
+            tool_calls,
+            usage: self.usage,
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -185,141 +342,30 @@ impl ChatClient for AnthropicClient {
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("POST {url} returned an error"))?;
+        let response = http_error_for_status(response, &url).await?;
 
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
-        let mut content = String::new();
-        let mut usage = Usage::default();
-        let mut tool_blocks: std::collections::BTreeMap<usize, ToolUseBlock> =
-            std::collections::BTreeMap::new();
+        let mut turn = StreamedTurn::default();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading model stream")?;
             buffer.extend_from_slice(&chunk);
+            // Anthropic frames each event as `event: <name>` + `data: {...}`,
+            // one line at a time.
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=position).collect();
                 let line = String::from_utf8_lossy(&line);
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                // Anthropic frames each event as `event: <name>` + `data: {...}`.
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let event: StreamEvent = match serde_json::from_str(data.trim()) {
-                    Ok(event) => event,
-                    Err(_) => continue,
-                };
-                match event.r#type.as_str() {
-                    "content_block_start" => {
-                        let block = event.content_block.as_ref();
-                        if block
-                            .and_then(|block| block.get("type"))
-                            .and_then(Value::as_str)
-                            == Some("tool_use")
-                        {
-                            let index = event.index.unwrap_or(tool_blocks.len());
-                            tool_blocks.entry(index).or_default().id = block
-                                .and_then(|block| block.get("id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            tool_blocks.entry(index).or_default().name = block
-                                .and_then(|block| block.get("name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                        }
-                    }
-                    "content_block_delta" => {
-                        if let Some(delta) = &event.delta {
-                            match delta.get("type").and_then(Value::as_str) {
-                                Some("text_delta") => {
-                                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                                        content.push_str(text);
-                                        on_event(crate::agent::AgentEvent::Token(text.to_string()));
-                                    }
-                                }
-                                Some("input_json_delta") => {
-                                    if let Some(fragment) =
-                                        delta.get("partial_json").and_then(Value::as_str)
-                                    {
-                                        let index = event.index.unwrap_or(0);
-                                        tool_blocks
-                                            .entry(index)
-                                            .or_default()
-                                            .input_json
-                                            .push_str(fragment);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "message_start" => {
-                        if let Some(input) = event
-                            .message
-                            .as_ref()
-                            .and_then(|message| message.get("usage"))
-                            .and_then(|usage| usage.get("input_tokens"))
-                            .and_then(Value::as_u64)
-                        {
-                            usage.prompt_tokens = input as u32;
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(output) = event
-                            .usage
-                            .as_ref()
-                            .and_then(|usage| usage.get("output_tokens"))
-                            .and_then(Value::as_u64)
-                        {
-                            usage.completion_tokens = output as u32;
-                        }
-                    }
-                    "error" => {
-                        let message = event
-                            .delta
-                            .as_ref()
-                            .and_then(|delta| delta.get("error"))
-                            .and_then(|error| error.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error");
-                        anyhow::bail!("model reported an error: {message}");
-                    }
-                    _ => {}
-                }
+                turn.push_line(line.trim(), on_event)?;
             }
         }
+        // A stream may end without the final newline.
+        if !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            turn.push_line(line.trim(), on_event)?;
+        }
 
-        let tool_calls = tool_blocks
-            .into_iter()
-            .filter(|(_, block)| !block.name.is_empty())
-            .map(|(_, block)| {
-                let arguments = if block.input_json.trim().is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_str(&block.input_json).unwrap_or(Value::Null)
-                };
-                ToolCall {
-                    id: Some(block.id),
-                    function: FunctionCall {
-                        name: block.name,
-                        arguments,
-                    },
-                }
-            })
-            .collect();
-
-        Ok(ChatResponse {
-            content,
-            tool_calls,
-            usage,
-        })
+        turn.finish()
     }
 }
 
@@ -378,6 +424,138 @@ mod tests {
             wire["tools"][0]["input_schema"],
             serde_json::json!({"type": "object"})
         );
+    }
+
+    /// Fold a whole Anthropic event stream the way the client does.
+    fn stream_body(body: &str) -> Result<ChatResponse> {
+        let mut turn = StreamedTurn::default();
+        let mut events: Vec<AgentEvent> = Vec::new();
+        let mut sink = |event: AgentEvent| events.push(event);
+        for line in body.lines() {
+            turn.push_line(line.trim(), &mut sink)?;
+        }
+        turn.finish()
+    }
+
+    #[test]
+    fn reassembles_text_and_usage_from_an_event_stream() {
+        let body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":41,\"output_tokens\":1}}}\n",
+            "\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n",
+            "\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n",
+            "\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":17}}\n",
+            "\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let turn = stream_body(body).unwrap();
+        assert_eq!(turn.content, "Hello there");
+        assert_eq!(
+            (turn.usage.prompt_tokens, turn.usage.completion_tokens),
+            (41, 17)
+        );
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn stitches_streamed_tool_arguments() {
+        let body = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"read_file\",\"input\":{}}}\n",
+            "\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n",
+            "\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Cargo.toml\\\"}\"}}\n",
+            "\n",
+        );
+        let turn = stream_body(body).unwrap();
+        let call = turn.tool_calls.first().expect("the tool call is kept");
+        assert_eq!(call.id.as_deref(), Some("toolu_9"));
+        assert_eq!(call.function.name, "read_file");
+        assert_eq!(
+            call.function.arguments_object()["path"],
+            serde_json::json!("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn whole_input_objects_are_kept() {
+        // No input_json_delta at all: the arguments arrived on content_block_start.
+        let body = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{\"path\":\"Cargo.toml\"}}}\n",
+            "\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        let turn = stream_body(body).unwrap();
+        assert_eq!(
+            turn.tool_calls[0].function.arguments_object()["path"],
+            serde_json::json!("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn parallel_tool_use_blocks_stay_apart() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"read_file\",\"input\":{\"path\":\"a\"}}}\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"list_dir\",\"input\":{\"path\":\".\"}}}\n",
+        );
+        let turn = stream_body(body).unwrap();
+        let names: Vec<&str> = turn
+            .tool_calls
+            .iter()
+            .map(|call| call.function.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read_file", "list_dir"],
+            "blocks keep their index order"
+        );
+    }
+
+    #[test]
+    fn an_error_event_carries_its_own_message() {
+        let body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        );
+        let error = stream_body(body).unwrap_err().to_string();
+        assert!(error.contains("Overloaded"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_stream_is_an_error_not_a_blank_answer() {
+        assert!(stream_body("").is_err());
+        assert!(stream_body("event: ping\ndata: not json\n\n").is_err());
+        // Keep-alive pings with no content are an empty answer, not a crash.
+        let turn = stream_body("event: ping\ndata: {\"type\":\"ping\"}\n\n").unwrap();
+        assert!(turn.content.is_empty());
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn non_data_lines_are_ignored() {
+        let body = concat!(
+            ": keep-alive comment\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n",
+            "\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert_eq!(stream_body(body).unwrap().content, "ok");
     }
 
     #[test]

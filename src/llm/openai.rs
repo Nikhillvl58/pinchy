@@ -5,12 +5,16 @@
 //! speaks the `/chat/completions` dialect with `data:`-framed SSE.
 
 use crate::agent::message::{Role, ToolCall};
-use crate::llm::{sse_data_lines, ChatClient, ChatRequest, ChatResponse, Usage};
+use crate::agent::AgentEvent;
+use crate::llm::{
+    http_error_for_status, sse_data_lines, ChatClient, ChatRequest, ChatResponse, Usage,
+};
 use crate::providers::ProviderConfig;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Client for one OpenAI-compatible endpoint (any model per request).
@@ -190,73 +194,147 @@ impl ChatClient for OpenAiClient {
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("POST {url} returned an error"))?;
+        let response = http_error_for_status(response, &url).await?;
 
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
-        let mut content = String::new();
-        let mut usage = Usage::default();
-        // Tool-call fragments, keyed by their stream index.
-        let mut calls: std::collections::BTreeMap<usize, ToolCall> =
-            std::collections::BTreeMap::new();
+        let mut turn = StreamedTurn::default();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading model stream")?;
             buffer.extend_from_slice(&chunk);
             // SSE frames are separated by a blank line; collect them, then
-            // pull every `data:` line out of the buffer.
+            // pull every `data:` line out of each frame.
             while let Some(position) = find_frame_end(&buffer) {
-                let frame: Vec<u8> = buffer.drain(..position).collect();
-                let text = String::from_utf8_lossy(&frame);
-                for line in sse_data_lines(&text) {
-                    let parsed: CompletionChunk = match serde_json::from_str(&line) {
-                        Ok(parsed) => parsed,
-                        Err(_) => continue,
-                    };
-                    if let Some(error) = parsed_error(&line) {
-                        anyhow::bail!("model reported an error: {error}");
+                let frame = drain_frame(&mut buffer, position);
+                turn.push(&frame, on_event)?;
+            }
+        }
+        // A server may close the connection without the final blank line.
+        if !buffer.is_empty() {
+            turn.push(&strip_carriage_returns(&buffer), on_event)?;
+        }
+
+        turn.finish()
+    }
+}
+
+/// The assistant turn, assembled from a stream of SSE frames.
+#[derive(Default)]
+struct StreamedTurn {
+    content: String,
+    usage: Usage,
+    /// Tool-call fragments, keyed by their stream index.
+    calls: BTreeMap<usize, ToolCall>,
+    /// Frames that decoded as JSON, so an empty stream is distinguishable
+    /// from a turn that simply had nothing to say.
+    frames: usize,
+}
+
+impl StreamedTurn {
+    /// Fold one complete SSE frame into the turn.
+    fn push(&mut self, frame: &str, on_event: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<()> {
+        for line in sse_data_lines(frame) {
+            let parsed: CompletionChunk = match serde_json::from_str(&line) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            };
+            self.frames += 1;
+            if let Some(error) = parsed_error(&line) {
+                anyhow::bail!("model reported an error: {error}");
+            }
+            for choice in &parsed.choices {
+                if let Some(delta) = &choice.delta.content {
+                    if !delta.is_empty() {
+                        self.content.push_str(delta);
+                        on_event(AgentEvent::Token(delta.clone()));
                     }
-                    for choice in &parsed.choices {
-                        if let Some(delta) = &choice.delta.content {
-                            if !delta.is_empty() {
-                                content.push_str(delta);
-                                on_event(crate::agent::AgentEvent::Token(delta.clone()));
-                            }
-                        }
-                        for call in &choice.delta.tool_calls {
-                            merge_tool_call(&mut calls, call);
-                        }
-                    }
-                    if let Some(reported) = parsed.usage {
-                        if let Some(count) = reported.prompt_tokens {
-                            usage.prompt_tokens = count;
-                        }
-                        if let Some(count) = reported.completion_tokens {
-                            usage.completion_tokens = count;
-                        }
-                    }
+                }
+                for call in &choice.delta.tool_calls {
+                    merge_tool_call(&mut self.calls, call);
+                }
+            }
+            if let Some(reported) = parsed.usage {
+                if let Some(count) = reported.prompt_tokens {
+                    self.usage.prompt_tokens = count;
+                }
+                if let Some(count) = reported.completion_tokens {
+                    self.usage.completion_tokens = count;
                 }
             }
         }
+        Ok(())
+    }
 
+    /// The finished turn. A stream that carried nothing at all is an
+    /// error, not a silent empty answer.
+    fn finish(self) -> Result<ChatResponse> {
+        if self.frames == 0 && self.content.is_empty() && self.calls.is_empty() {
+            anyhow::bail!("model stream ended without any content");
+        }
         Ok(ChatResponse {
-            content,
-            tool_calls: calls.into_values().collect(),
-            usage,
+            content: self.content,
+            tool_calls: self.calls.into_values().collect(),
+            usage: self.usage,
         })
     }
 }
 
-/// Find the end of a complete SSE frame (a blank line), if buffered.
+/// Take one complete frame out of `buffer`.
+fn drain_frame(buffer: &mut Vec<u8>, position: usize) -> String {
+    let frame: Vec<u8> = buffer.drain(..position).collect();
+    strip_carriage_returns(&frame).into_owned()
+}
+
+/// Buffered bytes as text, without the CR bytes SSE framing carries: a
+/// CRLF-terminated server would otherwise leave `\r` at the end of every
+/// line, and `\r\n` between frames would hide the blank line that ends one.
+fn strip_carriage_returns(buffer: &[u8]) -> std::borrow::Cow<'_, str> {
+    if buffer.contains(&b'\r') {
+        let stripped: Vec<u8> = buffer
+            .iter()
+            .copied()
+            .filter(|byte| *byte != b'\r')
+            .collect();
+        String::from_utf8_lossy(&stripped).into_owned().into()
+    } else {
+        String::from_utf8_lossy(buffer)
+    }
+}
+
+/// Find the end of a complete SSE frame, if buffered.
+///
+/// A frame ends at a blank line, and the spec allows LF, CR or CRLF
+/// line terminators, so all three are accepted: real servers and the
+/// proxies in front of them do frame with CRLF. A trailing CR is held
+/// back, because it may still turn out to be the first half of a CRLF
+/// split across two network reads.
 fn find_frame_end(buffer: &[u8]) -> Option<usize> {
     let mut index = 0;
-    while index + 1 < buffer.len() {
-        if buffer[index] == b'\n' && buffer[index + 1] == b'\n' {
-            return Some(index + 2);
+    let mut line_start = 0;
+    while index < buffer.len() {
+        match buffer[index] {
+            b'\n' => {
+                if index == line_start {
+                    return Some(index + 1);
+                }
+                index += 1;
+                line_start = index;
+            }
+            b'\r' => {
+                let crlf = buffer.get(index + 1) == Some(&b'\n');
+                // A CR as the last buffered byte is ambiguous: wait for more.
+                if !crlf && index + 1 == buffer.len() {
+                    return None;
+                }
+                if index == line_start {
+                    return Some(index + if crlf { 2 } else { 1 });
+                }
+                index += if crlf { 2 } else { 1 };
+                line_start = index;
+            }
+            _ => index += 1,
         }
-        index += 1;
     }
     None
 }
@@ -272,7 +350,11 @@ fn parsed_error(line: &str) -> Option<String> {
 }
 
 /// Fold one streamed tool-call fragment into the accumulator.
-fn merge_tool_call(calls: &mut std::collections::BTreeMap<usize, ToolCall>, raw: &Value) {
+///
+/// Servers stream `arguments` as a JSON *string*, in fragments, but some
+/// send a whole object instead; both are accepted, and the string form
+/// is left a string so `arguments_object` parses it once it is complete.
+fn merge_tool_call(calls: &mut BTreeMap<usize, ToolCall>, raw: &Value) {
     let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
     let entry = calls.entry(index).or_insert_with(|| ToolCall {
         id: None,
@@ -290,11 +372,16 @@ fn merge_tool_call(calls: &mut std::collections::BTreeMap<usize, ToolCall>, raw:
                 entry.function.name.push_str(name);
             }
         }
-        if let Some(fragment) = function.get("arguments").and_then(Value::as_str) {
-            match &mut entry.function.arguments {
+        match function.get("arguments") {
+            Some(Value::String(fragment)) => match &mut entry.function.arguments {
                 Value::String(existing) => existing.push_str(fragment),
-                _ => entry.function.arguments = Value::String(fragment.to_string()),
+                _ => entry.function.arguments = Value::String(fragment.clone()),
+            },
+            // An object (or any other non-string form) arrives whole.
+            Some(arguments) if !arguments.is_null() && entry.function.arguments.is_null() => {
+                entry.function.arguments = arguments.clone();
             }
+            _ => {}
         }
     }
 }
@@ -389,6 +476,130 @@ mod tests {
             call.function.arguments_object()["path"],
             serde_json::json!(1)
         );
+    }
+
+    /// Fold a whole SSE body the way the streaming loop does, frame by frame.
+    fn stream_body(body: &str) -> Result<ChatResponse> {
+        let mut buffer = body.as_bytes().to_vec();
+        let mut turn = StreamedTurn::default();
+        let mut events: Vec<AgentEvent> = Vec::new();
+        let mut sink = |event: AgentEvent| events.push(event);
+        while let Some(position) = find_frame_end(&buffer) {
+            let frame = drain_frame(&mut buffer, position);
+            turn.push(&frame, &mut sink)?;
+        }
+        if !buffer.is_empty() {
+            turn.push(&strip_carriage_returns(&buffer), &mut sink)?;
+        }
+        turn.finish()
+    }
+
+    #[test]
+    fn reassembles_a_whole_chat_stream() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":8}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let turn = stream_body(body).unwrap();
+        assert_eq!(turn.content, "Hello world");
+        assert_eq!(
+            (turn.usage.prompt_tokens, turn.usage.completion_tokens),
+            (31, 8)
+        );
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn crlf_framed_frames_are_framed_too() {
+        // Proxies in front of a model server routinely re-frame SSE as CRLF.
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n".to_owned()
+            + "data: [DONE]\r\n\r\n";
+        assert_eq!(stream_body(&body).unwrap().content, "hi");
+    }
+
+    #[test]
+    fn a_crlf_pair_split_across_reads_reassembles() {
+        // The CR lands at the end of one network read and the LF at the
+        // start of the next: the frame must not be cut in half, and the
+        // trailing CRLF must not be mistaken for a frame end on its own.
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"split\"}}]}\r\n\r\n";
+        let cut = body.rfind("\r\n\r\n").unwrap();
+        let reads = [&body[..cut + 1], &body[cut + 1..]];
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut turn = StreamedTurn::default();
+        let mut frames = 0;
+        let mut sink = |_: AgentEvent| {};
+        for read in reads {
+            buffer.extend_from_slice(read.as_bytes());
+            while let Some(position) = find_frame_end(&buffer) {
+                let frame = drain_frame(&mut buffer, position);
+                turn.push(&frame, &mut sink).unwrap();
+                frames += 1;
+            }
+            // Nothing is complete until the second read lands.
+            assert!(buffer.is_empty() || frames == 0);
+        }
+        assert_eq!(frames, 1, "exactly one frame came out of the two reads");
+        assert_eq!(turn.content, "split");
+    }
+
+    #[test]
+    fn the_last_frame_survives_a_stream_that_ends_early() {
+        // No blank line after the final frame: the server just hung up.
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\n".to_owned()
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n";
+        let turn = stream_body(&body).unwrap();
+        assert_eq!(turn.content, "tail");
+        assert_eq!(
+            (turn.usage.prompt_tokens, turn.usage.completion_tokens),
+            (7, 2)
+        );
+    }
+
+    #[test]
+    fn object_arguments_stream_through() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_o\",",
+            "\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let turn = stream_body(body).unwrap();
+        let call = turn.tool_calls.first().expect("the tool call is kept");
+        assert_eq!(call.id.as_deref(), Some("call_o"));
+        assert_eq!(call.function.name, "read_file");
+        assert_eq!(
+            call.function.arguments_object()["path"],
+            serde_json::json!("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn an_empty_stream_is_an_error_not_a_blank_answer() {
+        assert!(stream_body("data: [DONE]\n\n").is_err());
+        assert!(stream_body("").is_err());
+    }
+
+    #[test]
+    fn a_server_error_inside_the_stream_fails_the_turn() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"context length exceeded\"}}\n\n",
+        );
+        let error = stream_body(body).unwrap_err().to_string();
+        assert!(error.contains("context length exceeded"), "{error}");
+    }
+
+    #[test]
+    fn malformed_frames_are_skipped_not_fatal() {
+        let body = concat!(
+            "data: not json at all\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+        );
+        assert_eq!(stream_body(body).unwrap().content, "recovered");
     }
 
     #[test]
