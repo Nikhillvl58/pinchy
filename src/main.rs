@@ -6,6 +6,9 @@
 //! - `--print "prompt"`: one shot, plain text on stdout
 //! - company commands (`hire`, `task`, `run`, `board`, …): run a team of
 //!   agents, paperclip-style, from the same binary
+//!
+//! Conversations are saved as JSONL after every turn, so
+//! `--continue` and `--resume <id>` pick a conversation back up.
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -17,9 +20,10 @@ use pinchy::company::{Agent as TeamAgent, AgentState, RunRecord, ToolPolicy};
 use pinchy::config::Config;
 use pinchy::llm::{discover_models, Backends};
 use pinchy::providers::{CapturedModels, ModelRef, Providers};
+use pinchy::session::{Session, SessionLog, SessionStore};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -52,6 +56,14 @@ struct Cli {
     /// Path to a pinchy.toml config file.
     #[arg(short, long)]
     config: Option<PathBuf>,
+
+    /// Resume the most recent saved session (see `pinchy sessions`).
+    #[arg(long = "continue", conflicts_with = "resume")]
+    continue_: bool,
+
+    /// Resume a saved session by id.
+    #[arg(long)]
+    resume: Option<String>,
 
     /// Company directory for team commands (default: the config dir).
     #[arg(long, global = true)]
@@ -122,6 +134,8 @@ enum Command {
         #[arg(long, default_value = "50")]
         lines: usize,
     },
+    /// List saved sessions: id, when, model, turns.
+    Sessions,
 }
 
 #[derive(Subcommand, Debug)]
@@ -160,6 +174,9 @@ async fn main() -> Result<()> {
     let backends = build_backends(&providers)?;
 
     if let Some(command) = &cli.command {
+        if matches!(command, Command::Sessions) {
+            return list_sessions();
+        }
         return run_company_command(command, &cli, &backends).await;
     }
 
@@ -169,11 +186,18 @@ async fn main() -> Result<()> {
     }
 
     let config = Config::load(cli.config.as_deref())?;
+    let store = SessionStore::open_default()?;
+    let resumed = open_resumed(&cli, &store)?;
     let default_provider = cli
         .provider
         .clone()
         .unwrap_or_else(|| providers.names().first().cloned().unwrap_or_default());
-    let selector = cli.model.clone().unwrap_or_else(|| config.model.clone());
+    // A resumed session remembers its own model unless one was named.
+    let selector = cli
+        .model
+        .clone()
+        .or_else(|| resumed.as_ref().map(|session| session.model.clone()))
+        .unwrap_or_else(|| config.model.clone());
     let reference = ModelRef::parse(&selector, &default_provider, &providers.names())?;
     let provider_config = providers.get(&reference.provider)?;
     if provider_config.missing_api_key() {
@@ -187,10 +211,60 @@ async fn main() -> Result<()> {
         );
     }
 
+    let log = Arc::new(Mutex::new(match resumed {
+        Some(session) => SessionLog::resumed(session, store, config.max_history_turns),
+        None => SessionLog::new(store, config.max_history_turns),
+    }));
     match cli.print {
-        Some(prompt) => run_once(&config, &backends, &reference, prompt).await,
-        None => pinchy::tui::run(config, backends, reference).await,
+        Some(prompt) => run_once(&config, &backends, &reference, prompt, log).await,
+        None => pinchy::tui::run(config, backends, reference, log).await,
     }
+}
+
+/// `pinchy sessions`: what is saved, newest first.
+fn list_sessions() -> Result<()> {
+    let store = SessionStore::open_default()?;
+    let summaries = store.summaries();
+    if summaries.is_empty() {
+        println!("no saved sessions — every finished turn is saved; see README");
+        return Ok(());
+    }
+    let titles = format!("{:<26} {:<24} {:>5}  {}", "id", "started", "turns", "model");
+    println!("{titles}");
+    for summary in &summaries {
+        println!(
+            "{:<26} {:<24} {:>5}  {}",
+            summary.id, summary.started_at, summary.turns, summary.model
+        );
+    }
+    let total: usize = summaries.iter().map(|summary| summary.turns).sum();
+    println!(
+        "{} session(s), {} turn(s) · `pinchy --continue` resumes the newest, `pinchy --resume <id>` an older one",
+        summaries.len(),
+        total
+    );
+    Ok(())
+}
+
+/// Which session `--continue` / `--resume <id>` is asking for.
+fn open_resumed(cli: &Cli, store: &SessionStore) -> Result<Option<Session>> {
+    if !cli.continue_ && cli.resume.is_none() {
+        return Ok(None);
+    }
+    let id = match &cli.resume {
+        Some(id) => id.clone(),
+        None => store
+            .latest_id()?
+            .context("no saved session to continue — `pinchy sessions` lists what is saved")?,
+    };
+    let session = store.load(&id)?;
+    eprintln!(
+        "resuming session {} ({} turn(s), {})",
+        session.id,
+        session.turns.len(),
+        session.model
+    );
+    Ok(Some(session))
 }
 
 /// One client per configured provider.
@@ -230,18 +304,44 @@ async fn run_once(
     backends: &Backends,
     reference: &ModelRef,
     prompt: String,
+    log: Arc<Mutex<SessionLog>>,
 ) -> Result<()> {
     let tools = registry_for_config(config);
-    let mut agent = Agent::new(
-        backends.clone(),
-        &reference.provider,
-        &reference.model,
-        tools,
-        config.system_prompt.clone(),
-        config.max_iterations,
+    // A resumed conversation is replayed into the agent; a fresh one
+    // starts from the system prompt.
+    let conversation = log.lock().unwrap().conversation();
+    let mut agent = if conversation.is_empty() {
+        Agent::new(
+            backends.clone(),
+            &reference.provider,
+            &reference.model,
+            tools,
+            config.system_prompt.clone(),
+            config.max_iterations,
+        )
+    } else {
+        Agent::with_conversation(
+            backends.clone(),
+            &reference.provider,
+            &reference.model,
+            tools,
+            conversation,
+            config.max_iterations,
+        )
+    };
+    let before = agent.messages().len();
+    let outcome = agent.run(prompt.clone(), print_event).await;
+    let saved = log.lock().unwrap().record_turn(
+        before,
+        agent.messages(),
+        &prompt,
+        agent.usage(),
+        outcome.is_err(),
+        &agent.target(),
     );
-    let answer = agent.run(prompt, print_event).await?;
     let _ = std::io::stdout().flush();
+    saved.context("saving the session")?;
+    let answer = outcome?;
     if answer.is_empty() {
         eprintln!("model returned an empty answer");
     }
@@ -431,6 +531,7 @@ async fn run_company_command(command: &Command, cli: &Cli, backends: &Backends) 
                 }
             }
         }
+        Command::Sessions => {}
         Command::Log { lines } => {
             let guard = shared.lock().await;
             let path = guard.dir.join("events.jsonl");
