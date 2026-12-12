@@ -114,10 +114,21 @@ impl SessionStore {
             .read_sessions()
             .into_iter()
             .filter_map(Result::ok)
-            .map(|session| session.summary())
+            .map(|file| {
+                let mut summary = file.session.summary();
+                summary.mtime = file.mtime;
+                summary
+            })
             .collect();
+        // Ties on the millisecond timestamp are broken by the file's
+        // mtime, so a later save always lists first, and the (random)
+        // id only ever breaks a true tie.
         summaries.sort_by(|a, b| {
-            (b.updated_at.as_str(), b.id.as_str()).cmp(&(a.updated_at.as_str(), a.id.as_str()))
+            (b.updated_at.as_str(), b.mtime, b.id.as_str()).cmp(&(
+                a.updated_at.as_str(),
+                a.mtime,
+                a.id.as_str(),
+            ))
         });
         summaries
     }
@@ -127,13 +138,22 @@ impl SessionStore {
     /// `--continue` never silently resumes the wrong conversation.
     pub fn latest_id(&self) -> Result<Option<String>> {
         let mut newest: Option<SessionSummary> = None;
-        for session in self.read_sessions() {
-            let summary = session?.summary();
+        for file in self.read_sessions() {
+            let file = file?;
+            let mut summary = file.session.summary();
+            summary.mtime = file.mtime;
             let better = match &newest {
                 None => true,
                 Some(current) => {
-                    (summary.updated_at.as_str(), summary.id.as_str())
-                        > (current.updated_at.as_str(), current.id.as_str())
+                    (
+                        summary.updated_at.as_str(),
+                        summary.mtime,
+                        summary.id.as_str(),
+                    ) > (
+                        current.updated_at.as_str(),
+                        current.mtime,
+                        current.id.as_str(),
+                    )
                 }
             };
             if better {
@@ -143,8 +163,9 @@ impl SessionStore {
         Ok(newest.map(|summary| summary.id))
     }
 
-    /// Every readable session file, in directory order.
-    fn read_sessions(&self) -> Vec<Result<Session>> {
+    /// Every readable session file, in directory order, with the file's
+    /// modification time so callers can break `updated_at` ties.
+    fn read_sessions(&self) -> Vec<Result<SessionFile>> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -153,13 +174,24 @@ impl SessionStore {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
             .map(|entry| {
                 let path = entry.path();
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading session {}", path.display()))?;
-                Session::from_jsonl(&text)
-                    .with_context(|| format!("parsing session {}", path.display()))
+                let session = Session::from_jsonl(&text)
+                    .with_context(|| format!("parsing session {}", path.display()))?;
+                Ok(SessionFile { session, mtime })
             })
             .collect()
     }
+}
+
+/// One session file as read from disk: the parsed session plus the
+/// file's modification time.
+struct SessionFile {
+    session: Session,
+    mtime: std::time::SystemTime,
 }
 
 /// A saved conversation: its header plus its turns.
@@ -219,6 +251,9 @@ pub struct SessionSummary {
     pub id: String,
     pub started_at: String,
     pub updated_at: String,
+    /// The file's modification time, used only to break ties on the
+    /// (millisecond) `updated_at` so a later save sorts first.
+    pub mtime: std::time::SystemTime,
     pub model: String,
     pub turns: usize,
     pub messages: usize,
@@ -340,6 +375,7 @@ impl Session {
             messages: self.message_count(),
             prompt_tokens: 0,
             completion_tokens: 0,
+            mtime: std::time::UNIX_EPOCH,
         };
         for turn in &self.turns {
             summary.prompt_tokens += turn.usage.prompt_tokens;
