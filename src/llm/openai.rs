@@ -41,6 +41,17 @@ impl OpenAiClient {
         })
     }
 
+    /// POST one chat body, without checking the status.
+    async fn post_chat(&self, url: &str, body: &Value) -> Result<reqwest::Response> {
+        let mut http = self.http.post(url).json(body);
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        http.send()
+            .await
+            .with_context(|| format!("POST {url} failed"))
+    }
+
     /// List models via the OpenAI-compatible `/models` endpoint.
     pub async fn list_models(config: &ProviderConfig) -> Result<Vec<String>> {
         let url = format!("{}/models", config.base_url.trim_end_matches('/'));
@@ -186,14 +197,32 @@ impl ChatClient for OpenAiClient {
     ) -> Result<ChatResponse> {
         let url = format!("{}/chat/completions", self.base_url);
         let body = to_wire(request)?;
-        let mut http = self.http.post(&url).json(&body);
-        if let Some(key) = &self.api_key {
-            http = http.bearer_auth(key);
+        let mut response = self.post_chat(&url, &body).await?;
+
+        // Some OpenAI-compatible servers (NVIDIA NIM among them) refuse
+        // `stream_options` outright. Retry once without it: usage counts
+        // are lost, but the turn still answers instead of dying.
+        if response.status() == reqwest::StatusCode::BAD_REQUEST {
+            let body_text = response.text().await.unwrap_or_default();
+            if crate::llm::rejects_stream_options(&body_text) {
+                let trimmed = body_text.clone();
+                let mut retry = body.clone();
+                retry
+                    .as_object_mut()
+                    .map(|map| map.remove("stream_options"));
+                let retried = self.post_chat(&url, &retry).await?;
+                if retried.status().is_success() {
+                    response = retried;
+                } else {
+                    let detail =
+                        crate::llm::error_message(&trimmed).unwrap_or_else(|| trimmed.clone());
+                    anyhow::bail!("POST {url} failed: {detail}");
+                }
+            } else {
+                let detail = crate::llm::error_message(&body_text).unwrap_or(body_text);
+                anyhow::bail!("POST {url} failed: {detail}");
+            }
         }
-        let response = http
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
         let response = http_error_for_status(response, &url).await?;
 
         let mut stream = response.bytes_stream();

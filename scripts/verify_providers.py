@@ -105,6 +105,72 @@ def openai_error() -> list[str]:
     ]
 
 
+def nim_rejects_stream_options() -> dict:
+    """How NVIDIA NIM answers `stream_options`: a 400 with a `detail`."""
+    return {
+        "status": 400,
+        "body": json.dumps(
+            {"detail": "stream_options is not supported with this model"}
+        ),
+    }
+
+
+def nim_tool_call() -> list[str]:
+    """A NIM tool call: string argument fragments, `tool_calls`, no usage."""
+    turns: list[str] = []
+    turns.append(
+        "data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "chatcmpl-nim-1",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": ""},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        + "\n\n"
+    )
+    for fragment in ['{"path":', ' "notes.txt"}']:
+        turns.append(
+            "data: "
+            + json.dumps(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"tool_calls": [{"index": 0, "function": {"arguments": fragment}}]},
+                        }
+                    ]
+                }
+            )
+            + "\n\n"
+        )
+    turns.append(
+        "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}) + "\n\n"
+    )
+    return turns + ["data: [DONE]\n\n"]
+
+
+def nim_error() -> dict:
+    """A NIM-shaped 404: the message lives in `detail`, not `error.message`."""
+    return {
+        "status": 404,
+        "body": json.dumps({"detail": "Model nvidia/nope not found"}),
+    }
+
+
 # --- Anthropic SSE turns -------------------------------------------------
 
 
@@ -463,6 +529,11 @@ def check_fn(checks: dict, requests: list[dict], kind: str) -> bool:
                 f"{label} asks for usage",
                 json.dumps(body.get("stream_options")),
             )
+        if expect.get("no_stream_options"):
+            ok &= check(
+                "stream_options" not in body,
+                f"{label} drops stream_options",
+            )
         if expect.get("system_top_level") is not None:
             ok &= check(
                 body.get("system") == expect["system_top_level"],
@@ -518,7 +589,55 @@ def build_cases(dialect: str) -> list[Case]:
         usage = anthropic_text("Token counters work.", prompt=123, completion=45)
         kind = "anthropic"
 
-    cases = [
+    cases: list[Case] = []
+    if kind == "openai":
+        # NVIDIA NIM speaks the same dialect, with quirks of its own.
+        cases += [
+            Case(
+                f"{dialect}/13-nim-stream-options-rejected",
+                kind,
+                [nim_rejects_stream_options(), {"chunks": text, "delay_ms": 5}],
+                {
+                    "stdout_has": [("the retry still answers", "Hello from the fake server.")],
+                    "exit": 0,
+                    "requests": [
+                        {"include_usage": True, "note": "the first attempt asks for usage"},
+                        {"no_stream_options": True, "note": "the retry drops stream_options"},
+                    ],
+                },
+            ),
+            Case(
+                f"{dialect}/14-nim-detail-error",
+                kind,
+                [nim_error()],
+                {
+                    "stderr_has": [("the NIM message reaches the user", "Model nvidia/nope not found")],
+                    "exit": 1,
+                },
+            ),
+            Case(
+                f"{dialect}/15-nim-tool-call-fragments",
+                kind,
+                [
+                    {"chunks": nim_tool_call(), "delay_ms": 5},
+                    {"chunks": text, "delay_ms": 5},
+                ],
+                {
+                    "stdout_has": [("final answer after the tool", "Hello from the fake server.")],
+                    "stderr_has": [
+                        ("tool call is reported", "[tool] read_file"),
+                        ("tool result is reported", "[tool] read_file [ok]"),
+                    ],
+                    "exit": 0,
+                    "requests": [
+                        {"tools": ["read_file", "write_file", "list_dir"]},
+                        {"marker_in_tool_result": True},
+                    ],
+                },
+            ),
+        ]
+
+    cases += [
         Case(
             f"{dialect}/1-plain-stream",
             kind,

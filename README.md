@@ -77,9 +77,18 @@ config dir, or passed with `--providers`; copy `examples/providers.json`):
 ```
 
 Three dialects ship in the box: **ollama**, **openai** (OpenAI, Groq,
-OpenRouter, DeepSeek, xAI, llama.cpp, LM Studio, vLLM — anything that
-speaks `/chat/completions`), and **anthropic** (`/v1/messages`). API keys
-come from environment variables, never the file.
+OpenRouter, DeepSeek, xAI, **NVIDIA NIM** — `integrate.api.nvidia.com/v1`
+— llama.cpp, LM Studio, vLLM: anything that speaks `/chat/completions`),
+and **anthropic** (`/v1/messages`). API keys come from environment
+variables, never the file.
+
+NVIDIA NIM works out of the box, including its quirks: it rejects
+`stream_options` with a 400 (pinchy retries once without it, so the
+answer still arrives; usage counts just don't), it answers errors as
+`{"detail": "..."}` instead of OpenAI's shape (that message reaches
+you), and its tool calls stream as JSON-string fragments (reassembled
+like OpenAI's). `scripts/verify_providers.py` covers all three against a
+faithful fake server.
 
 ```console
 $ pinchy --models                        # ask each provider what it serves
@@ -93,7 +102,6 @@ $ pinchy --provider claude -p "review this repo"
 used stays selectable with tab-completable `provider:model` strings. In
 the TUI, `/model provider:model` switches live.
 
-<<<<<<< HEAD
 ## Sessions: keep the thread
 
 Every finished turn is saved, so you can close the terminal and pick the
@@ -140,11 +148,9 @@ History is bounded — a session keeps the newest
 conversation that runs for weeks does not grow forever. A turn that
 stopped between a tool call and its result is trimmed on replay, since
 providers reject that shape.
-=======
 Interactive turns show token counts on the status bar (`ready · 42
 tokens`), and one-shot runs print `[usage] N prompt + M completion
 tokens` on stderr.
->>>>>>> burst/provider-verify
 
 ## Configuration
 
@@ -169,7 +175,6 @@ auto = ["read_file", "list_dir", "fetch_url", "list_tasks", "create_task",
 require = ["write_file", "run_command"]
 ```
 
-<<<<<<< HEAD
 ## MCP: tools from external servers
 
 pinchy speaks [MCP](https://modelcontextprotocol.io): tools that live
@@ -227,7 +232,6 @@ in your `pinchy.toml`, then plain `nanolize serve` on your PATH. The
 turn gets the built-in tools plus every `mcp__nanolize__*` tool and
 ends with a report: what it found, what it changed (or would change,
 listing concrete edits), and what is risky.
-=======
 ## Approvals: who says yes
 
 pinchy's tools are real capabilities — they write files and run commands
@@ -256,7 +260,6 @@ The lists replace the defaults wholesale, so name every tool you want
 unattended. Under a company, every approval and refusal is written to
 the audit log (`pinchy log`) as `tool_approved` / `tool_refused`, with
 who approved it — you, `--yes`, or the session.
->>>>>>> burst/tool-approvals
 
 ## How it works
 
@@ -288,12 +291,9 @@ Module map (`src/`):
 | `approvals.rs` | the auto/require policy, the prompt, `--yes`, refusal |
 | `llm/` | Ollama / OpenAI / Anthropic clients, plus a scripted test model |
 | `tools/` | the `Tool` trait, JSON schemas, built-ins |
-<<<<<<< HEAD
 | `session/` | conversations saved as JSONL, listed and resumed |
 | `tui/` | interactive UI (transcript, input, status) |
-=======
 | `tui/` | interactive UI (transcript, input, status, approval prompt) |
->>>>>>> burst/tool-approvals
 | `config.rs` | TOML config with validation |
 | `mcp.rs` | the MCP client: stdio + streamable-HTTP transports, and the `mcp` / `nanolize` commands |
 
@@ -366,17 +366,19 @@ JSON.
 
 ## Roadmap
 
-<<<<<<< HEAD
-- [ ] Conversation persistence and resume
-<<<<<<< HEAD
-=======
-- [ ] MCP client (tools from external servers)
+Shipped since v0.1:
+
+- [x] MCP client — stdio and streamable HTTP servers, `mcp__server__tool` tools, `pinchy mcp list`, `pinchy nanolize <repo>`
+- [x] Any provider through `providers.json` (Ollama, OpenAI-compatible, Anthropic) with model capture
 - [x] Conversation persistence and resume (`--continue`, `--resume`, `sessions`)
->>>>>>> burst/session-resume
-- [ ] Per-tool approval prompts before first use
-=======
 - [x] Per-tool approval prompts before first use
->>>>>>> burst/tool-approvals
+- [x] Session token counts on the status bar
+
+Still open:
+
+- [ ] MCP `resources/` and `prompts/` support
+- [ ] Company runs use the session store
+- [ ] `sessions --json`, session deletion and cross-session search
 
 ## Development
 

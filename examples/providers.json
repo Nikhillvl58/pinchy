@@ -33,6 +33,16 @@
       "kind": "openai",
       "base_url": "http://localhost:1234/v1",
       "models": []
+    },
+    "nvidia": {
+      "kind": "openai",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key_env": "NVIDIA_API_KEY",
+      "models": [
+        "nvidia/llama-3.3-70b-instruct",
+        "nvidia/nemotron-4-340b-instruct",
+        "nvidia/qwen2.5-coder-32b-instruct"
+      ]
     }
   }
 }

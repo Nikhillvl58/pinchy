@@ -24,11 +24,19 @@ use std::sync::Arc;
 /// the user instead of a bare status code.
 pub fn error_message(body: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
-    parsed
-        .get("error")?
-        .get("message")?
-        .as_str()
-        .map(str::to_string)
+    // OpenAI-compatible servers use `error.message`; NVIDIA NIM and some
+    // others answer with a top-level `detail` string instead.
+    if let Some(message) = parsed.get("error").and_then(|error| error.get("message")) {
+        return message.as_str().map(str::to_string);
+    }
+    parsed.get("detail")?.as_str().map(str::to_string)
+}
+
+/// True when an error body is a server refusing `stream_options` — the
+/// way NVIDIA NIM answers a field it does not implement.
+pub fn rejects_stream_options(body: &str) -> bool {
+    let text = body.to_ascii_lowercase();
+    text.contains("stream_options") || text.contains("stream options")
 }
 
 /// A failed HTTP response, reported with the provider's own message:
@@ -176,6 +184,33 @@ pub async fn discover_models(config: &ProviderConfig) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_detail_field_nvidia_nim_style() {
+        assert_eq!(
+            error_message(r#"{"detail": "Model nvidia/nope not found"}"#).as_deref(),
+            Some("Model nvidia/nope not found")
+        );
+        // OpenAI's shape still wins when both appear.
+        assert_eq!(
+            error_message(r#"{"error": {"message": "real one"}, "detail": "other"}"#).as_deref(),
+            Some("real one")
+        );
+    }
+
+    #[test]
+    fn recognizes_a_server_refusing_stream_options() {
+        assert!(rejects_stream_options(
+            r#"{"detail": "stream_options is not supported with this model"}"#
+        ));
+        assert!(rejects_stream_options(
+            r#"{"error": "unknown field stream_options"}"#
+        ));
+        assert!(!rejects_stream_options(r#"{"detail": "rate limited"}"#));
+        assert!(!rejects_stream_options(
+            r#"{"error": {"message": "bad model"}}"#
+        ));
+    }
 
     #[test]
     fn reads_the_message_out_of_a_provider_error_body() {
