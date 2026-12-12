@@ -1,0 +1,37 @@
+[package]
+name = "pinchy"
+version = "0.1.0"
+edition = "2021"
+description = "A small, fast AI coding agent that lives in your terminal: local models, streaming TUI, real tool use."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Nikhillvl58/pinchy"
+keywords = ["ai", "agent", "cli", "llm", "tui"]
+categories = ["command-line-utilities", "asynchronous"]
+
+[lib]
+name = "pinchy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pinchy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "5.0"
+futures-util = "0.3"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "default-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "process", "net"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+strip = true
