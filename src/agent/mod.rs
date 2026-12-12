@@ -62,6 +62,28 @@ impl Agent {
         }
     }
 
+    /// Create an agent mid-conversation, aimed at a persisted
+    /// conversation: the system prompt is already the first message, so
+    /// nothing is seeded here.
+    pub fn with_conversation(
+        backends: Backends,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        tools: ToolRegistry,
+        messages: Vec<Message>,
+        max_iterations: usize,
+    ) -> Self {
+        Self {
+            backends,
+            provider: provider.into(),
+            model: model.into(),
+            tools,
+            messages,
+            max_iterations,
+            last_usage: Usage::default(),
+        }
+    }
+
     /// Add a user turn and drive the loop until the model answers with
     /// plain text. Every interesting moment is reported through
     /// `on_event`; the final answer text is also returned.
@@ -237,6 +259,30 @@ mod tests {
         assert_eq!(messages[0].role, message::Role::System);
         assert_eq!(messages[0].content, "be helpful");
         assert_eq!(agent.target(), "ollama:test-model");
+    }
+
+    #[test]
+    fn resumes_a_persisted_conversation() {
+        let conversation: Vec<Message> = serde_json::from_value(serde_json::json!([
+            {"role": "system", "content": "be helpful"},
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"}
+        ]))
+        .unwrap();
+        let agent = Agent::with_conversation(
+            Backends::empty(),
+            "ollama",
+            "m",
+            ToolRegistry::default(),
+            conversation.clone(),
+            3,
+        );
+        assert_eq!(agent.messages().len(), 3);
+        assert_eq!(agent.messages()[0].role, message::Role::System);
+        assert_eq!(agent.messages()[1].content, "earlier question");
+        assert_eq!(agent.messages()[2].role, message::Role::Assistant);
+        // Nothing extra is seeded: what was saved is what is replayed.
+        assert_eq!(agent.messages().len(), conversation.len());
     }
 
     #[test]

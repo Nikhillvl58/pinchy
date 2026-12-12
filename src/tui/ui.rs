@@ -115,6 +115,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .map(|name| format!(" · tool: {name}"))
         .unwrap_or_default();
+    let session = if app.session.is_empty() {
+        String::new()
+    } else {
+        format!(" · session {}", app.session)
+    };
     let status = Line::from(vec![
         Span::styled(
             " pinchy ",
@@ -124,6 +129,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(" {} ", app.target)),
+        Span::raw(session),
         Span::styled(
             format!(" {} ", app.status),
             Style::default().fg(status_color(app)),

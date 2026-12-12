@@ -11,6 +11,7 @@
 //!   or HTTP
 //! - [`company`] — the orchestration layer: agents, tasks, budgets,
 //!   approvals and the audit log, paperclip-style
+//! - [`session`] — conversations saved as JSONL, listed and resumed
 //! - [`tui`] — the streaming terminal interface
 
 pub mod agent;
@@ -19,6 +20,7 @@ pub mod config;
 pub mod llm;
 pub mod mcp;
 pub mod providers;
+pub mod session;
 pub mod tools;
 pub mod tui;
 

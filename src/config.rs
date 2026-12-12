@@ -21,6 +21,8 @@ pub struct Config {
     pub system_prompt: String,
     /// Hard cap on model→tool round trips per user turn.
     pub max_iterations: usize,
+    /// Turns a saved session keeps; the oldest are dropped first.
+    pub max_history_turns: usize,
     /// Which tool families the agent may use.
     pub tools: ToolsConfig,
     /// External MCP servers whose tools join the registry.
@@ -44,6 +46,7 @@ impl Default for Config {
             endpoint: "http://localhost:11434".to_string(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_iterations: 12,
+            max_history_turns: crate::session::DEFAULT_MAX_HISTORY_TURNS,
             tools: ToolsConfig::default(),
             mcp: McpConfig::default(),
         }
@@ -144,6 +147,10 @@ impl Config {
         anyhow::ensure!(
             self.max_iterations >= 1,
             "max_iterations must be at least 1"
+        );
+        anyhow::ensure!(
+            self.max_history_turns >= 1,
+            "max_history_turns must be at least 1"
         );
         anyhow::ensure!(!self.model.trim().is_empty(), "model must not be empty");
         let mut seen: Vec<&str> = Vec::new();
@@ -264,6 +271,13 @@ mod tests {
     }
 
     #[test]
+    fn history_is_bounded_by_default() {
+        let config = Config::default();
+        assert!(config.max_history_turns >= 1);
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn no_mcp_servers_by_default() {
         assert!(Config::default().mcp.servers.is_empty());
     }
@@ -338,5 +352,16 @@ mod tests {
         )
         .unwrap();
         assert!(config.validate().is_err());
+    }
+
+    fn rejects_zero_history_turns() {
+        let config = Config::from_toml("max_history_turns = 0").unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_history_bound_from_toml() {
+        let config = Config::from_toml("max_history_turns = 5").unwrap();
+        assert_eq!(config.max_history_turns, 5);
     }
 }

@@ -93,6 +93,53 @@ $ pinchy --provider claude -p "review this repo"
 used stays selectable with tab-completable `provider:model` strings. In
 the TUI, `/model provider:model` switches live.
 
+## Sessions: keep the thread
+
+Every finished turn is saved, so you can close the terminal and pick the
+conversation back up — in the TUI or with `--print`.
+
+```console
+$ pinchy --print "read Cargo.toml and tell me the crate name"
+[tool] read_file {"path":"Cargo.toml"}
+The crate is named pinchy.
+
+$ pinchy --continue --print "and which edition?"
+resuming session 20261212-195230-48291 (1 turn(s), fake:test)
+[tool] read_file {"path":"Cargo.toml"}
+[paste]
+```
+
+- **`pinchy sessions`** lists what is saved: id, when it started, turn
+  count and the model, newest first.
+- **`pinchy --continue`** resumes the most recent session.
+- **`pinchy --resume <id>`** resumes an older one by its id.
+- In the TUI, a resumed session comes back as a scrollable transcript,
+  and the status bar shows the session id. `Ctrl+L` clears the screen
+  without touching what is on disk.
+
+Sessions live in `<config dir>/pinchy/sessions/<id>.jsonl` (on Linux,
+`~/.config/pinchy/sessions/`); `PINCHY_SESSION_DIR` moves that folder.
+Nothing is written until a turn finishes, so opening pinchy and leaving
+saves nothing. Each file is one JSON object per line:
+
+```jsonl
+{"type":"header","id":"20261212-195230-48291","started_at":"2026-12-12T19:52:30.412","model":"fake:test","system_prompt":"You are pinchy…"}
+{"type":"turn","at":"2026-12-12T19:53:04.118","prompt":"read Cargo.toml","usage":{"prompt_tokens":41,"completion_tokens":17},"failed":false,"messages":[{"role":"user","content":"read Cargo.toml"},{"role":"assistant","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"Cargo.toml"}}}]},{"role":"tool","tool_name":"read_file","tool_call_id":"call_read_file","content":"[package]\nname = \"pinchy\"…"},{"role":"assistant","content":"The crate is named pinchy."}]}
+```
+
+The header carries the id, the start time and the system prompt; each
+turn carries the prompt, the messages that turn produced (assistant
+tool calls and tool results included), the tokens it used, and whether
+it ended in an answer. `failed` turns are kept on purpose: the model's
+reply to a turn that died is still context. Write it out with anything
+that reads JSONL.
+
+History is bounded — a session keeps the newest
+`max_history_turns` turns (50 by default) and drops the oldest, so a
+conversation that runs for weeks does not grow forever. A turn that
+stopped between a tool call and its result is trimmed on replay, since
+providers reject that shape.
+
 ## Configuration
 
 Optional `pinchy.toml` (looked up in `.` then your config dir, or pass
@@ -102,6 +149,7 @@ Optional `pinchy.toml` (looked up in `.` then your config dir, or pass
 model = "qwen2.5-coder:7b"
 endpoint = "http://localhost:11434"
 max_iterations = 12
+max_history_turns = 50   # turns a saved session keeps, oldest dropped first
 system_prompt = "You are pinchy, a coding agent."
 
 [tools]
@@ -197,6 +245,7 @@ Module map (`src/`):
 | `agent/` | the tool-use loop and the `AgentEvent` stream |
 | `llm/ollama.rs` | Ollama streaming client, NDJSON reassembly |
 | `tools/` | the `Tool` trait, JSON schemas, built-ins |
+| `session/` | conversations saved as JSONL, listed and resumed |
 | `tui/` | interactive UI (transcript, input, status) |
 | `config.rs` | TOML config with validation |
 | `mcp.rs` | the MCP client: stdio + streamable-HTTP transports, and the `mcp` / `nanolize` commands |
@@ -268,7 +317,12 @@ JSON.
 
 ## Roadmap
 
+<<<<<<< HEAD
 - [ ] Conversation persistence and resume
+=======
+- [ ] MCP client (tools from external servers)
+- [x] Conversation persistence and resume (`--continue`, `--resume`, `sessions`)
+>>>>>>> burst/session-resume
 - [ ] Per-tool approval prompts before first use
 
 ## Development

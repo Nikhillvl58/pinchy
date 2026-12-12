@@ -11,11 +11,12 @@ pub use ollama::sse_data_lines;
 use crate::agent::message::{Message, ToolCall};
 use crate::providers::{ModelRef, ProviderConfig, ProviderKind};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
 /// What a turn consumed.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -85,6 +86,11 @@ impl Backends {
                 config.api_key(),
             )?),
         };
+        self.insert(name, client)
+    }
+
+    /// Register a client built somewhere else (tests, embedders).
+    pub fn insert(&mut self, name: &str, client: Arc<dyn ChatClient>) -> Result<()> {
         Arc::get_mut(&mut self.inner)
             .context("clients are shared")
             .map(|map| {
