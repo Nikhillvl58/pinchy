@@ -70,6 +70,8 @@ pub struct App {
     /// stopped and the keys below answer it instead of typing.
     pub pending_approval: Option<ApprovalRequest>,
     pub should_quit: bool,
+    /// Tokens spent in this session, shown in the status bar.
+    pub tokens: u32,
 }
 
 impl App {
@@ -99,6 +101,7 @@ impl App {
             pending_approval: None,
             answerer,
             should_quit: false,
+            tokens: 0,
         }
     }
 
@@ -176,7 +179,7 @@ impl App {
                 self.push_tool(format!("✖ {name} — not approved by {by}; it did not run"));
                 self.status = "thinking".to_string();
             }
-            AgentEvent::Done { content, .. } => {
+            AgentEvent::Done { content, usage } => {
                 let streamed = self.streaming.take().unwrap_or_default();
                 let text = if !streamed.is_empty() {
                     streamed
@@ -188,6 +191,9 @@ impl App {
                 }
                 self.busy = false;
                 self.status = "ready".to_string();
+                // The turn's usage rides along on Done; add it to the
+                // session total the status bar shows.
+                self.tokens = self.tokens.saturating_add(usage.total());
             }
             AgentEvent::Failed(error) => {
                 self.flush_stream();
@@ -619,6 +625,7 @@ mod tests {
     }
 
     use crate::approvals::{Answer, ApprovalLink, ApprovalRequest, Approver, Interactive};
+    use crate::llm::Usage;
     use crate::session::SessionLog;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -752,5 +759,74 @@ mod tests {
             .ask(&ApprovalRequest::new("write_file", json!({})))
             .await;
         assert_eq!(answer, Answer::Denied("you".to_string()));
+    }
+
+    /// The whole UI, rendered row by row into an in-memory terminal.
+    fn rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            Terminal::new(TestBackend::new(width, height)).expect("the test terminal builds");
+        let frame = terminal
+            .draw(|frame| ui::draw(frame, app))
+            .expect("the UI draws");
+        frame
+            .buffer
+            .content
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect()
+    }
+
+    /// The status bar — the last row of the rendered frame.
+    fn status_line(app: &mut App) -> String {
+        let mut rendered = rows(app, 90, 6);
+        rendered.pop().unwrap_or_default()
+    }
+
+    fn done(tokens: u32) -> AgentEvent {
+        AgentEvent::Done {
+            content: "answered".to_string(),
+            usage: Usage {
+                prompt_tokens: tokens / 2,
+                completion_tokens: tokens - tokens / 2,
+            },
+        }
+    }
+
+    #[test]
+    fn the_status_bar_starts_quiet() {
+        let mut app = App::new("fake:fake-model".to_string(), None);
+        let line = status_line(&mut app);
+        assert!(line.contains("fake:fake-model"), "{line}");
+        assert!(line.contains("ready"), "{line}");
+        assert!(!line.contains("tokens"), "nothing was spent yet: {line}");
+    }
+
+    #[test]
+    fn the_status_bar_shows_usage_after_a_turn() {
+        let mut app = App::new("fake:fake-model".to_string(), None);
+        app.apply(done(42));
+        assert_eq!(app.tokens, 42);
+        let line = status_line(&mut app);
+        assert!(line.contains("42 tokens"), "{line}");
+        assert!(line.contains("ready"), "{line}");
+    }
+
+    #[test]
+    fn usage_accumulates_across_turns() {
+        let mut app = App::new("fake:fake-model".to_string(), None);
+        app.apply(done(30));
+        app.apply(done(12));
+        assert_eq!(app.tokens, 42);
+        assert!(status_line(&mut app).contains("42 tokens"));
+    }
+
+    #[test]
+    fn a_failed_turn_leaves_the_count_alone() {
+        let mut app = App::new("fake:fake-model".to_string(), None);
+        app.apply(done(30));
+        app.apply(AgentEvent::Failed("boom".to_string()));
+        assert_eq!(app.tokens, 30);
+        assert_eq!(app.status, "failed");
+        assert!(status_line(&mut app).contains("30 tokens"));
     }
 }

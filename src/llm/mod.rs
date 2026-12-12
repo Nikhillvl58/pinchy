@@ -17,6 +17,41 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+/// The message a provider's error body carries, if any.
+///
+/// Both dialects put it under `error.message`; a non-JSON body falls
+/// back to its own text so a plain-text or HTML error still reaches
+/// the user instead of a bare status code.
+pub fn error_message(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    parsed
+        .get("error")?
+        .get("message")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A failed HTTP response, reported with the provider's own message:
+/// a status code alone rarely says what to do about it.
+pub async fn http_error_for_status(
+    response: reqwest::Response,
+    url: &str,
+) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let detail = error_message(&body).or_else(|| {
+        let trimmed = body.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    match detail {
+        Some(detail) => anyhow::bail!("POST {url} failed with {status}: {detail}"),
+        None => anyhow::bail!("POST {url} failed with {status}"),
+    }
+}
+
 /// What a turn consumed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -135,5 +170,22 @@ pub async fn discover_models(config: &ProviderConfig) -> Result<Vec<String>> {
         ProviderKind::Ollama => ollama::list_models(config).await,
         ProviderKind::Openai => openai::OpenAiClient::list_models(config).await,
         ProviderKind::Anthropic => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_message_out_of_a_provider_error_body() {
+        assert_eq!(
+            error_message(r#"{"error": {"message": "rate limited", "type": "rate_limit"}}"#)
+                .as_deref(),
+            Some("rate limited"),
+        );
+        // Nothing to say about a body that has no message in it.
+        assert_eq!(error_message(r#"{"error": {"type": "rate_limit"}}"#), None);
+        assert_eq!(error_message("not json at all"), None);
     }
 }
