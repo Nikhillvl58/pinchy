@@ -3,9 +3,10 @@
 
 pub mod message;
 
+use crate::approvals::{Answer, ApprovalRequest, Approvals};
 use crate::llm::{Backends, ChatRequest, ChatResponse, Usage};
 use crate::tools::ToolRegistry;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use message::{Message, ToolCall};
 use serde_json::Value;
 use std::sync::Arc;
@@ -24,18 +25,27 @@ pub enum AgentEvent {
         ok: bool,
         preview: String,
     },
+    /// The approval policy wants a yes for this call before it runs.
+    ApprovalRequested { name: String, args: Value },
+    /// Someone (or `--yes`) approved the call; it runs now.
+    ApprovalGranted { name: String, by: String },
+    /// The call was refused. It did not run, and the refusal is what
+    /// the model sees as the tool's result.
+    ApprovalDenied { name: String, by: String },
     /// The turn finished; `content` is the final answer.
     Done { content: String, usage: Usage },
     /// The turn failed; the string is the error chain.
     Failed(String),
 }
 
-/// A single agent session: model target, tools, and conversation state.
+/// A single agent session: model target, tools, approvals and
+/// conversation state.
 pub struct Agent {
     backends: Backends,
     provider: String,
     model: String,
     tools: ToolRegistry,
+    approvals: Approvals,
     messages: Vec<Message>,
     max_iterations: usize,
     last_usage: Usage,
@@ -56,6 +66,7 @@ impl Agent {
             provider: provider.into(),
             model: model.into(),
             tools,
+            approvals: Approvals::unrestricted(),
             messages: vec![Message::system(system_prompt)],
             max_iterations,
             last_usage: Usage::default(),
@@ -78,10 +89,24 @@ impl Agent {
             provider: provider.into(),
             model: model.into(),
             tools,
+            approvals: Approvals::unrestricted(),
             messages,
             max_iterations,
             last_usage: Usage::default(),
         }
+    }
+
+    /// Attach an approval policy. Without one the agent runs its tools
+    /// unattended, which is right for embedders that gate tools
+    /// themselves and for tests that have no one to ask.
+    pub fn with_approvals(mut self, approvals: Approvals) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The approval policy this agent enforces.
+    pub fn approvals(&self) -> &Approvals {
+        &self.approvals
     }
 
     /// Add a user turn and drive the loop until the model answers with
@@ -152,6 +177,12 @@ impl Agent {
 
     /// Run one tool call, reporting start and finish, and return the
     /// text the model should see.
+    ///
+    /// When the approval policy needs a yes, the turn waits for it —
+    /// the model's key press in the TUI, or a refusal when nobody can
+    /// be asked. A refused call never runs: the model gets the refusal
+    /// as the tool's error, so the answer you read says what did not
+    /// happen rather than quietly skipping it.
     async fn execute_call<F>(&self, call: &ToolCall, on_event: &mut F) -> Result<String>
     where
         F: FnMut(AgentEvent),
@@ -162,6 +193,38 @@ impl Agent {
             name: name.clone(),
             args: compact_json(&args),
         });
+        if self.approvals.requires(&name) {
+            let request = ApprovalRequest::new(name.clone(), args.clone());
+            on_event(AgentEvent::ApprovalRequested {
+                name: name.clone(),
+                args: args.clone(),
+            });
+            match self.approvals.ask(&request).await {
+                Answer::Approved(by) => {
+                    on_event(AgentEvent::ApprovalGranted {
+                        name: name.clone(),
+                        by,
+                    });
+                }
+                Answer::Denied(by) => {
+                    on_event(AgentEvent::ApprovalDenied {
+                        name: name.clone(),
+                        by: by.clone(),
+                    });
+                    bail!("`{name}` was not approved by {by}, so it did not run");
+                }
+                Answer::Unavailable => {
+                    on_event(AgentEvent::ApprovalDenied {
+                        name: name.clone(),
+                        by: "nobody to ask".to_string(),
+                    });
+                    bail!(
+                        "`{name}` needs approval and nobody is here to ask: \
+                         run with --yes, or add `{name}` to approvals.auto in pinchy.toml"
+                    );
+                }
+            }
+        }
         let outcome = self.tools.execute(&name, args).await;
         let (ok, text) = match &outcome {
             Ok(text) => (true, text.clone()),
@@ -226,6 +289,181 @@ fn preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approvals::{ApprovalPolicy, Approvals};
+    use crate::config::{ApprovalsConfig, Config};
+    use crate::llm::testing::{answer, tool_call};
+    use message::Role;
+    use serde_json::json;
+
+    fn backends_with(turns: Vec<ChatResponse>) -> Backends {
+        let mut backends = Backends::empty();
+        backends
+            .insert(
+                "test",
+                crate::llm::testing::ScriptedClient::new(turns).shared(),
+            )
+            .unwrap();
+        backends
+    }
+
+    /// A fresh, empty directory for tools to write into.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("pinchy-approvals-{name}-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn agent(backends: Backends, approvals: Approvals) -> Agent {
+        Agent::new(
+            backends,
+            "test",
+            "test-model",
+            ToolRegistry::from_config(&Config::default()),
+            "be careful",
+            4,
+        )
+        .with_approvals(approvals)
+    }
+
+    fn default_policy() -> ApprovalPolicy {
+        ApprovalPolicy::from_config(&ApprovalsConfig::default())
+    }
+
+    #[tokio::test]
+    async fn a_refused_tool_never_runs_and_the_model_is_told() {
+        let dir = scratch("refused");
+        let file = dir.join("note.txt");
+        let backends = backends_with(vec![
+            tool_call(
+                "write_file",
+                json!({"path": file.to_string_lossy(), "content": "should not exist"}),
+            ),
+            answer("I was not allowed to write the file."),
+        ]);
+        let mut agent = agent(backends, Approvals::unattended(default_policy()));
+
+        let mut events = Vec::new();
+        let answer = agent
+            .run("write a note", |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(answer, "I was not allowed to write the file.");
+        assert!(!file.exists(), "a refused tool must not have run");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ApprovalDenied { name, .. } if name == "write_file"
+            )),
+            "the refusal is reported: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolResult { name, ok, .. } if name == "write_file" && *ok
+            )),
+            "no successful tool result may be reported"
+        );
+
+        // The refusal reaches the model as the tool's error, so the
+        // conversation says what did not happen.
+        let tool_message = agent
+            .messages()
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("the tool call is answered");
+        assert!(
+            tool_message.content.contains("needs approval"),
+            "{}",
+            tool_message.content
+        );
+        assert!(
+            tool_message.content.contains("--yes"),
+            "{}",
+            tool_message.content
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_approval_runs_the_same_tool() {
+        let dir = scratch("pre-approved");
+        let file = dir.join("note.txt");
+        let backends = backends_with(vec![
+            tool_call(
+                "write_file",
+                json!({"path": file.to_string_lossy(), "content": "written under --yes"}),
+            ),
+            answer("written"),
+        ]);
+        let mut agent = agent(backends, Approvals::pre_approved(default_policy()));
+
+        let mut events = Vec::new();
+        agent
+            .run("write a note", |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "written under --yes"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ApprovalGranted { name, by } if name == "write_file" && by == "--yes"
+        )));
+    }
+
+    #[tokio::test]
+    async fn auto_tools_ask_for_nothing() {
+        let dir = scratch("auto");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "already here").unwrap();
+        let backends = backends_with(vec![
+            tool_call("read_file", json!({"path": file.to_string_lossy()})),
+            answer("read it"),
+        ]);
+        // Nobody to ask at all: an auto tool must still work.
+        let mut agent = agent(backends, Approvals::unattended(default_policy()));
+
+        let mut events = Vec::new();
+        agent
+            .run("read the note", |event| events.push(event))
+            .await
+            .unwrap();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ApprovalRequested { .. }
+                    | AgentEvent::ApprovalDenied { .. }
+                    | AgentEvent::ApprovalGranted { .. }
+            )),
+            "no approval traffic for an auto tool: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_does_not_end_the_turn() {
+        let dir = scratch("refusal-continues");
+        let file = dir.join("note.txt");
+        let backends = backends_with(vec![
+            tool_call("run_command", json!({"command": "echo should not run"})),
+            answer("the command was refused, so I stopped"),
+        ]);
+        let mut agent = Agent::new(
+            backends,
+            "test",
+            "test-model",
+            ToolRegistry::from_config(&Config::from_toml("[tools]\nshell = true").unwrap()),
+            "system",
+            4,
+        )
+        .with_approvals(Approvals::unattended(default_policy()));
+
+        let answer = agent.run("run echo", |_| {}).await.unwrap();
+        assert_eq!(answer, "the command was refused, so I stopped");
+        assert!(!file.exists());
+    }
 
     #[test]
     fn preview_trims_and_collapses() {

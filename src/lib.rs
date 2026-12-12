@@ -2,7 +2,8 @@
 //!
 //! The crate is split into five parts:
 //!
-//! - [`config`] — user configuration (model, endpoint, enabled tools)
+//! - [`config`] — user configuration (model, endpoint, enabled tools,
+//!   which tools need approval)
 //! - [`providers`] — any model provider via JSON, with model capture
 //! - [`llm`] — backends: Ollama, OpenAI-compatible, Anthropic
 //! - [`agent`] — the tool-use loop that drives a conversation to an answer
@@ -15,6 +16,7 @@
 //! - [`tui`] — the streaming terminal interface
 
 pub mod agent;
+pub mod approvals;
 pub mod company;
 pub mod config;
 pub mod llm;

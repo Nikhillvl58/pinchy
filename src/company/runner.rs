@@ -9,8 +9,9 @@
 //! [`super::tools`] can read and write the same live state mid-run.
 
 use super::ops;
-use super::{now_stamp, AgentEvent, Company, RunRecord, Task, TaskState};
+use super::{now_stamp, AgentEvent, Company, Event, RunRecord, Task, TaskState};
 use crate::agent::Agent;
+use crate::approvals::Approvals;
 use crate::llm::Backends;
 use crate::tools::ToolRegistry;
 use anyhow::{Context, Result};
@@ -106,11 +107,16 @@ pub fn task_prompt(company: &Company, task: &Task) -> String {
 
 /// Run one task through its assigned agent, recording the outcome.
 /// This is the heartbeat; [`dispatch_next`] picks the task for you.
+///
+/// `approvals` gates the tools the agent calls: with nobody to ask
+/// (`pinchy run` without `--yes`) a tool the policy requires is
+/// refused and the refusal lands in the audit log.
 pub async fn run_task(
     company: &SharedCompany,
     task_id: &str,
     backends: &Backends,
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    approvals: &Approvals,
 ) -> Result<RunRecord> {
     {
         let mut guard = company.lock().await;
@@ -176,9 +182,19 @@ pub async fn run_task(
         registry,
         persona,
         12, // enough round trips for real work
-    );
+    )
+    .with_approvals(approvals.clone());
 
-    let outcome = agent.run(prompt, &mut *on_event).await;
+    // Collect the approval trail while the run works, then fold it into
+    // the company's audit log: who approved what, and what was refused.
+    let mut trail: Vec<Event> = Vec::new();
+    let mut forward = |event: AgentEvent| {
+        if let Some(kind) = approval_audit_kind(&event) {
+            trail.push(audit_event(kind, &agent_id, &event));
+        }
+        on_event(event);
+    };
+    let outcome = agent.run(prompt, &mut forward).await;
     let finished_at = now_stamp();
     let usage = agent.usage();
     let tokens = u64::from(usage.total());
@@ -202,6 +218,9 @@ pub async fn run_task(
 
     {
         let mut guard = company.lock().await;
+        for event in &trail {
+            guard.audit(&event.kind, &event.actor, &event.detail);
+        }
         ops::charge_agent(&mut guard, &agent_id, tokens)?;
         ops::record_run(&mut guard, task_id, record.clone(), tokens)?;
         let kind = if ok { "run_finished" } else { "run_failed" };
@@ -233,14 +252,41 @@ pub async fn dispatch_next(
     company: &SharedCompany,
     backends: &Backends,
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    approvals: &Approvals,
 ) -> Result<Option<RunRecord>> {
     let task_id = { company.lock().await.next_dispatchable_id() };
     let Some(task_id) = task_id else {
         return Ok(None);
     };
-    run_task(company, &task_id, backends, on_event)
+    run_task(company, &task_id, backends, on_event, approvals)
         .await
         .map(Some)
+}
+
+/// The audit kind an approval event maps to.
+fn approval_audit_kind(event: &AgentEvent) -> Option<&'static str> {
+    match event {
+        AgentEvent::ApprovalGranted { .. } => Some("tool_approved"),
+        AgentEvent::ApprovalDenied { .. } => Some("tool_refused"),
+        _ => None,
+    }
+}
+
+/// An approval event as one audit line.
+fn audit_event(kind: &str, agent_id: &str, event: &AgentEvent) -> Event {
+    let detail = match event {
+        AgentEvent::ApprovalGranted { name, by } => format!("{name} approved by {by}"),
+        AgentEvent::ApprovalDenied { name, by } => {
+            format!("{name} refused by {by}; it did not run")
+        }
+        _ => String::new(),
+    };
+    Event {
+        at: now_stamp(),
+        kind: kind.to_string(),
+        actor: agent_id.to_string(),
+        detail,
+    }
 }
 
 /// First lines of an answer, for the run record.
@@ -276,5 +322,135 @@ pub fn readiness(company: &Company, agent_id: &str) -> String {
             }
         }
         Err(err) => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approvals::{ApprovalPolicy, Approvals};
+    use crate::config::ApprovalsConfig;
+    use crate::llm::testing::{answer, tool_call, ScriptedClient};
+    use serde_json::json;
+
+    /// A company with one ready agent and one task assigned to it.
+    async fn company_with_a_task(name: &str) -> (SharedCompany, std::path::PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("pinchy-runner-{name}-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let company = Company::open(&dir, Backends::empty()).unwrap();
+        let shared = Arc::new(Mutex::new(company));
+        {
+            let mut guard = shared.lock().await;
+            guard.doc.auto_approve = true;
+            ops::hire(
+                &mut guard,
+                super::super::Agent {
+                    id: "eng".into(),
+                    title: "Engineer".into(),
+                    persona: "build it".into(),
+                    target: "ollama:test".into(),
+                    tools: super::super::ToolPolicy::All,
+                    reports_to: None,
+                    budget_tokens: None,
+                    spend_tokens: 0,
+                    state: super::super::AgentState::Ready,
+                    hired_at: now_stamp(),
+                },
+            )
+            .unwrap();
+            ops::create_task(&mut guard, "write a file", "make note.txt", Some("eng")).unwrap();
+        }
+        (shared, dir)
+    }
+
+    fn backends(want: std::path::PathBuf) -> Backends {
+        let mut backends = Backends::empty();
+        backends
+            .insert(
+                "ollama",
+                ScriptedClient::new(vec![
+                    tool_call(
+                        "write_file",
+                        json!({"path": want.to_string_lossy(), "content": "written"}),
+                    ),
+                    answer("the file is written"),
+                ])
+                .shared(),
+            )
+            .unwrap();
+        backends
+    }
+
+    /// Read the audit log back off disk.
+    fn audit_lines(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_tool_is_audited_and_does_not_run() {
+        let (shared, dir) = company_with_a_task("refused").await;
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let target = scratch.join("note.txt");
+
+        let approvals =
+            Approvals::unattended(ApprovalPolicy::from_config(&ApprovalsConfig::default()));
+        let record = run_task(
+            &shared,
+            "T-1",
+            &backends(target.clone()),
+            &mut |_| {},
+            &approvals,
+        )
+        .await
+        .unwrap();
+
+        assert!(record.ok, "the run finishes; the model answers anyway");
+        assert!(!target.exists(), "the refused tool must not have run");
+        let lines = audit_lines(&dir);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("tool_refused") && line.contains("write_file")),
+            "the refusal is in the audit log: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_pre_approved_tool_is_audited_as_approved() {
+        let (shared, dir) = company_with_a_task("approved").await;
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let target = scratch.join("note.txt");
+
+        let approvals =
+            Approvals::pre_approved(ApprovalPolicy::from_config(&ApprovalsConfig::default()));
+        let record = run_task(
+            &shared,
+            "T-1",
+            &backends(target.clone()),
+            &mut |_| {},
+            &approvals,
+        )
+        .await
+        .unwrap();
+
+        assert!(record.ok);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "written");
+        let lines = audit_lines(&dir);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("tool_approved") && line.contains("--yes")),
+            "the approval trail says who approved it: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

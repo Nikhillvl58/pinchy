@@ -27,6 +27,26 @@ pub struct Config {
     pub tools: ToolsConfig,
     /// External MCP servers whose tools join the registry.
     pub mcp: McpConfig,
+    /// Which tools need a yes before they run.
+    pub approvals: ApprovalsConfig,
+}
+
+/// Per-tool approval lists.
+///
+/// A tool name in `require` needs a yes before it runs; a name in
+/// `auto` never asks. `require` wins when a name is in both, and any
+/// name in neither needs a yes — which is how tools from an MCP server
+/// stay gated until you list them. Entries ending in `*` match by
+/// prefix, so `mcp_*` covers every MCP tool.
+///
+/// These lists replace the defaults wholesale: name every tool you
+/// want unattended, including pinchy's own company tools if you run a
+/// team. See [`crate::approvals::AUTO_APPROVED`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub auto: Vec<String>,
+    pub require: Vec<String>,
 }
 
 /// Toggles for the built-in tool families.
@@ -49,6 +69,22 @@ impl Default for Config {
             max_history_turns: crate::session::DEFAULT_MAX_HISTORY_TURNS,
             tools: ToolsConfig::default(),
             mcp: McpConfig::default(),
+            approvals: ApprovalsConfig::default(),
+        }
+    }
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            auto: crate::approvals::AUTO_APPROVED
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
+            require: crate::approvals::REQUIRES_APPROVAL
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
         }
     }
 }
@@ -165,6 +201,15 @@ impl Config {
             );
             seen.push(&server.name);
         }
+        for (list, label) in [
+            (&self.approvals.auto, "approvals.auto"),
+            (&self.approvals.require, "approvals.require"),
+        ] {
+            anyhow::ensure!(
+                list.iter().all(|entry| !entry.trim().is_empty()),
+                "{label} must not contain an empty tool name"
+            );
+        }
         Ok(())
     }
 }
@@ -274,7 +319,17 @@ mod tests {
     fn history_is_bounded_by_default() {
         let config = Config::default();
         assert!(config.max_history_turns >= 1);
-        config.validate().unwrap();
+    }
+
+    #[test]
+    fn approval_defaults_gate_the_dangerous_tools() {
+        let config = Config::default();
+        assert!(config.approvals.auto.contains(&"read_file".to_string()));
+        assert!(config.approvals.require.contains(&"write_file".to_string()));
+        assert!(config
+            .approvals
+            .require
+            .contains(&"run_command".to_string()));
     }
 
     #[test]
@@ -354,6 +409,7 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    #[test]
     fn rejects_zero_history_turns() {
         let config = Config::from_toml("max_history_turns = 0").unwrap();
         assert!(config.validate().is_err());
@@ -363,5 +419,36 @@ mod tests {
     fn parses_history_bound_from_toml() {
         let config = Config::from_toml("max_history_turns = 5").unwrap();
         assert_eq!(config.max_history_turns, 5);
+    }
+
+    #[test]
+    fn parses_an_approvals_block() {
+        let config = Config::from_toml(
+            r#"
+            [approvals]
+            auto = ["read_file", "mcp_*"]
+            require = ["write_file"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.approvals.auto, vec!["read_file", "mcp_*"]);
+        assert_eq!(config.approvals.require, vec!["write_file"]);
+        // The omitted list keeps its defaults.
+        let policy = crate::approvals::ApprovalPolicy::from_config(&config.approvals);
+        assert!(policy.requires("write_file"));
+        assert!(!policy.requires("mcp_github_create_issue"));
+    }
+
+    #[test]
+    fn an_empty_approvals_entry_is_rejected() {
+        let config = Config::from_toml(
+            r#"
+            [approvals]
+            auto = ["read_file", ""]
+            "#,
+        )
+        .unwrap();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("approvals.auto"), "{error}");
     }
 }

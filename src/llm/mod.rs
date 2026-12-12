@@ -1,9 +1,11 @@
 //! Model backends. Every backend speaks the same request/response
 //! shape, so the agent loop and the tool registry are provider-agnostic.
+//! [`testing`] has a backend that answers from a script.
 
 pub mod anthropic;
 pub mod ollama;
 pub mod openai;
+pub mod testing;
 
 /// Shared SSE frame parsing for the streaming backends.
 pub use ollama::sse_data_lines;
@@ -89,7 +91,8 @@ impl Backends {
         self.insert(name, client)
     }
 
-    /// Register a client built somewhere else (tests, embedders).
+    /// Insert an already-built client. Tests (and embedders with their
+    /// own transport) use this instead of [`Backends::add`].
     pub fn insert(&mut self, name: &str, client: Arc<dyn ChatClient>) -> Result<()> {
         Arc::get_mut(&mut self.inner)
             .context("clients are shared")
