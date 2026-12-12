@@ -108,7 +108,41 @@ system_prompt = "You are pinchy, a coding agent."
 filesystem = true
 web = true
 shell = false   # opt-in: can run arbitrary commands
+
+[approvals]
+auto = ["read_file", "list_dir", "fetch_url", "list_tasks", "create_task",
+       "comment_task", "finish_task", "check_budget"]
+require = ["write_file", "run_command"]
 ```
+
+## Approvals: who says yes
+
+pinchy's tools are real capabilities — they write files and run commands
+with your permissions. The approval layer puts you (or an explicit
+`--yes`) between the model and anything with a side effect.
+
+A tool in `require` stops the turn and asks: in the TUI the prompt
+replaces the input box and shows the tool and its arguments — `[y]`
+once, `[a]` always for this session, `[n]` no, `Esc` no. `read_file`,
+`list_dir` and `fetch_url` run unattended out of the box, together with
+pinchy's own company tools, which already land in the audit log.
+
+Three rules hold everywhere:
+
+- **A tool that needs a yes never runs silently.** With nobody to ask
+  (`--print` without `--yes`, or `pinchy run`) the call is refused and
+  the refusal is what the model sees, so the answer says what did not
+  happen.
+- **`require` beats `auto`**, so a slip in the config cannot open a
+  door.
+- **Unknown names need a yes.** That is what keeps tools from an MCP
+  server gated until you list them; a trailing `*` matches by prefix
+  (`mcp_*` covers every MCP tool).
+
+The lists replace the defaults wholesale, so name every tool you want
+unattended. Under a company, every approval and refusal is written to
+the audit log (`pinchy log`) as `tool_approved` / `tool_refused`, with
+who approved it — you, `--yes`, or the session.
 
 ## How it works
 
@@ -137,9 +171,10 @@ Module map (`src/`):
 | path | role |
 | --- | --- |
 | `agent/` | the tool-use loop and the `AgentEvent` stream |
-| `llm/ollama.rs` | Ollama streaming client, NDJSON reassembly |
+| `approvals.rs` | the auto/require policy, the prompt, `--yes`, refusal |
+| `llm/` | Ollama / OpenAI / Anthropic clients, plus a scripted test model |
 | `tools/` | the `Tool` trait, JSON schemas, built-ins |
-| `tui/` | interactive UI (transcript, input, status) |
+| `tui/` | interactive UI (transcript, input, status, approval prompt) |
 | `config.rs` | TOML config with validation |
 
 Adding a tool means implementing one trait with four methods and
@@ -157,6 +192,8 @@ registering it — the schema you return is what the model sees.
 - **File tools are yours too.** They resolve paths against your working
   directory and run with your permissions — same reach as you in a
   terminal. Path containment beyond that is on the roadmap.
+- **A tool that needs a yes never runs silently.** Unattended and
+  gated is a refusal, never a quiet run.
 
 ## Running a team: the company
 
@@ -200,7 +237,7 @@ What's in the box:
   `create_task`, `comment_task`, `finish_task`, `check_budget` — so a
   manager agent can decompose work, not just do it
 - **Audit log** (`pinchy log`): every hire, approval, transition, task,
-  run and refusal, as JSONL
+  run, tool approval and tool refusal, as JSONL
 
 Everything persists as `company.json` plus `events.jsonl` in the company
 directory (`--company`, default `~/.pinchy/companies/default`), so the
@@ -211,7 +248,7 @@ JSON.
 
 - [ ] MCP client (tools from external servers)
 - [ ] Conversation persistence and resume
-- [ ] Per-tool approval prompts before first use
+- [x] Per-tool approval prompts before first use
 
 ## Development
 

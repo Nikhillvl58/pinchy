@@ -10,6 +10,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pinchy::agent::{Agent, AgentEvent};
+use pinchy::approvals::{ApprovalPolicy, Approvals};
 use pinchy::company::board;
 use pinchy::company::ops;
 use pinchy::company::runner::{self, SharedCompany};
@@ -52,6 +53,11 @@ struct Cli {
     /// Path to a pinchy.toml config file.
     #[arg(short, long)]
     config: Option<PathBuf>,
+
+    /// Pre-approve tool calls the approval policy would ask about, for
+    /// scripted use. Nothing is asked and nothing is refused.
+    #[arg(long)]
+    yes: bool,
 
     /// Company directory for team commands (default: the config dir).
     #[arg(long, global = true)]
@@ -188,8 +194,8 @@ async fn main() -> Result<()> {
     }
 
     match cli.print {
-        Some(prompt) => run_once(&config, &backends, &reference, prompt).await,
-        None => pinchy::tui::run(config, backends, reference).await,
+        Some(prompt) => run_once(&config, &backends, &reference, prompt, cli.yes).await,
+        None => pinchy::tui::run(config, backends, reference, cli.yes).await,
     }
 }
 
@@ -225,11 +231,14 @@ async fn list_models(providers: &Providers, captured: &mut CapturedModels) -> Re
 }
 
 /// Non-interactive mode: stream to stdout, log tool use to stderr.
+/// A tool the approval policy requires is refused unless `--yes` was
+/// passed — never run silently.
 async fn run_once(
     config: &Config,
     backends: &Backends,
     reference: &ModelRef,
     prompt: String,
+    yes: bool,
 ) -> Result<()> {
     let tools = registry_for_config(config);
     let mut agent = Agent::new(
@@ -239,7 +248,8 @@ async fn run_once(
         tools,
         config.system_prompt.clone(),
         config.max_iterations,
-    );
+    )
+    .with_approvals(approvals_for(config, yes));
     let answer = agent.run(prompt, print_event).await?;
     let _ = std::io::stdout().flush();
     if answer.is_empty() {
@@ -253,6 +263,15 @@ fn print_event(event: AgentEvent) {
     match event {
         AgentEvent::Token(text) => print!("{text}"),
         AgentEvent::ToolCall { name, args } => eprintln!("[tool] {name} {args}"),
+        AgentEvent::ApprovalRequested { name, args } => {
+            eprintln!("[approval] {name} {}", compact(&args))
+        }
+        AgentEvent::ApprovalGranted { name, by } => {
+            eprintln!("[approval] {name} approved by {by}")
+        }
+        AgentEvent::ApprovalDenied { name, by } => {
+            eprintln!("[approval] {name} refused by {by}; it did not run")
+        }
         AgentEvent::ToolResult { name, ok, preview } => {
             eprintln!(
                 "[tool] {name} [{}] {preview}",
@@ -275,8 +294,26 @@ fn registry_for_config(config: &Config) -> pinchy::tools::ToolRegistry {
     pinchy::tools::ToolRegistry::from_config(config)
 }
 
+/// The approval policy from config, plus who answers it: `--yes` when
+/// the flag is set, otherwise nobody — and a refusal for anything the
+/// policy gates.
+fn approvals_for(config: &Config, yes: bool) -> Approvals {
+    let policy = ApprovalPolicy::from_config(&config.approvals);
+    if yes {
+        Approvals::pre_approved(policy)
+    } else {
+        Approvals::unattended(policy)
+    }
+}
+
+/// One-line JSON, for the `[approval]` lines in print mode.
+fn compact(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
 /// Every company subcommand, dispatched.
 async fn run_company_command(command: &Command, cli: &Cli, backends: &Backends) -> Result<()> {
+    let config = Config::load(cli.config.as_deref())?;
     let shared = open_company(cli, backends).await?;
 
     match command {
@@ -407,12 +444,15 @@ async fn run_company_command(command: &Command, cli: &Cli, backends: &Backends) 
             }
         }
         Command::Run { task, all } => {
+            // Company runs are unattended: the same policy, answered by
+            // `--yes` or refused and audited.
+            let approvals = approvals_for(&config, cli.yes);
             let mut ran = 0;
             loop {
                 let outcome = if let Some(task_id) = task {
-                    Some(run_a_task(&shared, backends, task_id).await?)
+                    Some(run_a_task(&shared, backends, task_id, &approvals).await?)
                 } else {
-                    runner::dispatch_next(&shared, backends, &mut print_event).await?
+                    runner::dispatch_next(&shared, backends, &mut print_event, &approvals).await?
                 };
                 match outcome {
                     Some(record) => {
@@ -449,8 +489,9 @@ async fn run_a_task(
     shared: &SharedCompany,
     backends: &Backends,
     task_id: &str,
+    approvals: &Approvals,
 ) -> Result<RunRecord> {
-    let record = runner::run_task(shared, task_id, backends, &mut print_event).await;
+    let record = runner::run_task(shared, task_id, backends, &mut print_event, approvals).await;
     match record {
         Ok(record) => {
             report_run(&record);

@@ -1,19 +1,34 @@
 //! Drawing: a scrollable transcript, an input box, and a status bar.
 
 use super::{App, Speaker};
+use crate::approvals::ApprovalRequest;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
+/// Height of the input box, and of the approval prompt that replaces it.
+const INPUT_HEIGHT: u16 = 3;
+/// Room for the tool, a few lines of arguments, and the keys.
+const PROMPT_HEIGHT: u16 = 8;
+/// How many lines of arguments the prompt shows before trimming.
+const PROMPT_ARG_LINES: usize = 3;
+
 /// Draw the whole interface.
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    // An approval prompt needs room for the arguments; the input box
+    // steps aside while the turn waits for the answer.
+    let input_height = if app.pending_approval.is_some() {
+        PROMPT_HEIGHT
+    } else {
+        INPUT_HEIGHT
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(frame.area());
@@ -86,8 +101,69 @@ fn prefix_for(speaker: Speaker) -> &'static str {
     }
 }
 
+/// The approval prompt: the tool, its arguments, and the keys that
+/// answer it. The agent turn is stopped until one is pressed.
+fn draw_prompt(frame: &mut Frame, request: &ApprovalRequest, area: Rect) {
+    let mut lines = vec![Line::from(vec![
+        Span::styled(" allow ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            request.tool.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("?"),
+    ])];
+    // Trim the arguments so the keys below always stay visible; the
+    // full arguments are already on the transcript line above.
+    let pretty = request.pretty();
+    let mut arguments = pretty.lines();
+    for line in arguments.by_ref().take(PROMPT_ARG_LINES) {
+        lines.push(Line::from(Span::styled(
+            line.to_string(),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if arguments.next().is_some() {
+        lines.push(Line::from(Span::styled(
+            "  …",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(" [y] once ", Style::default().fg(Color::Green)),
+        Span::raw("· "),
+        Span::styled(
+            "[a] always this session ",
+            Style::default().fg(Color::Green),
+        ),
+        Span::raw("· "),
+        Span::styled("[n] no", Style::default().fg(Color::Red)),
+        Span::raw(" · Esc no"),
+    ]));
+
+    let prompt = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Span::styled(
+                    " approval ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .border_style(Style::default().fg(Color::Yellow)),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(prompt, area);
+}
+
 /// The single-line input box.
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(request) = &app.pending_approval {
+        draw_prompt(frame, request, area);
+        return;
+    }
     let input = Paragraph::new(app.input.as_str()).block(
         Block::default()
             .borders(Borders::ALL)
@@ -139,6 +215,7 @@ fn status_color(app: &App) -> Color {
         "ready" => Color::Green,
         "failed" => Color::Red,
         "thinking" | "streaming" | "running a tool" => Color::Yellow,
+        "approval needed" | "approving a tool" | "refusing a tool" => Color::Yellow,
         _ => Color::Gray,
     }
 }

@@ -23,6 +23,26 @@ pub struct Config {
     pub max_iterations: usize,
     /// Which tool families the agent may use.
     pub tools: ToolsConfig,
+    /// Which tools need a yes before they run.
+    pub approvals: ApprovalsConfig,
+}
+
+/// Per-tool approval lists.
+///
+/// A tool name in `require` needs a yes before it runs; a name in
+/// `auto` never asks. `require` wins when a name is in both, and any
+/// name in neither needs a yes — which is how tools from an MCP server
+/// stay gated until you list them. Entries ending in `*` match by
+/// prefix, so `mcp_*` covers every MCP tool.
+///
+/// These lists replace the defaults wholesale: name every tool you
+/// want unattended, including pinchy's own company tools if you run a
+/// team. See [`crate::approvals::AUTO_APPROVED`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub auto: Vec<String>,
+    pub require: Vec<String>,
 }
 
 /// Toggles for the built-in tool families.
@@ -43,6 +63,22 @@ impl Default for Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_iterations: 12,
             tools: ToolsConfig::default(),
+            approvals: ApprovalsConfig::default(),
+        }
+    }
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            auto: crate::approvals::AUTO_APPROVED
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
+            require: crate::approvals::REQUIRES_APPROVAL
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
         }
     }
 }
@@ -108,6 +144,15 @@ impl Config {
             "max_iterations must be at least 1"
         );
         anyhow::ensure!(!self.model.trim().is_empty(), "model must not be empty");
+        for (list, label) in [
+            (&self.approvals.auto, "approvals.auto"),
+            (&self.approvals.require, "approvals.require"),
+        ] {
+            anyhow::ensure!(
+                list.iter().all(|entry| !entry.trim().is_empty()),
+                "{label} must not contain an empty tool name"
+            );
+        }
         Ok(())
     }
 }
@@ -153,5 +198,53 @@ mod tests {
     fn rejects_zero_iterations() {
         let config = Config::from_toml("max_iterations = 0").unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn approval_defaults_gate_the_dangerous_tools() {
+        let config = Config::default();
+        assert!(config.approvals.auto.contains(&"read_file".to_string()));
+        assert!(config.approvals.require.contains(&"write_file".to_string()));
+        assert!(config
+            .approvals
+            .require
+            .contains(&"run_command".to_string()));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_an_approvals_block() {
+        let config = Config::from_toml(
+            r#"
+            [approvals]
+            auto = ["read_file", "mcp_*"]
+            require = ["write_file"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.approvals.auto, vec!["read_file", "mcp_*"]);
+        assert_eq!(config.approvals.require, vec!["write_file"]);
+        // The omitted list keeps its defaults.
+        assert!(config
+            .approvals
+            .require
+            .iter()
+            .any(|tool| tool == "write_file"));
+        let policy = crate::approvals::ApprovalPolicy::from_config(&config.approvals);
+        assert!(policy.requires("write_file"));
+        assert!(!policy.requires("mcp_github_create_issue"));
+    }
+
+    #[test]
+    fn an_empty_approvals_entry_is_rejected() {
+        let config = Config::from_toml(
+            r#"
+            [approvals]
+            auto = ["read_file", ""]
+            "#,
+        )
+        .unwrap();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("approvals.auto"), "{error}");
     }
 }
