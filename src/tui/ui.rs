@@ -115,6 +115,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .map(|name| format!(" · tool: {name}"))
         .unwrap_or_default();
+    // Nothing to show until the first turn finishes.
+    let tokens = if app.tokens == 0 {
+        String::new()
+    } else {
+        format!(" · {} tokens", app.tokens)
+    };
     let status = Line::from(vec![
         Span::styled(
             " pinchy ",
@@ -129,6 +135,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(status_color(app)),
         ),
         Span::raw(tool),
+        Span::raw(tokens),
         Span::raw(" · Esc quit · PgUp/PgDn scroll "),
     ]);
     frame.render_widget(Paragraph::new(status), area);
