@@ -93,6 +93,10 @@ $ pinchy --provider claude -p "review this repo"
 used stays selectable with tab-completable `provider:model` strings. In
 the TUI, `/model provider:model` switches live.
 
+Interactive turns show token counts on the status bar (`ready · 42
+tokens`), and one-shot runs print `[usage] N prompt + M completion
+tokens` on stderr.
+
 ## Configuration
 
 Optional `pinchy.toml` (looked up in `.` then your config dir, or pass
@@ -220,6 +224,20 @@ $ cargo test            # unit + integration tests
 $ cargo clippy --all-targets -- -D warnings
 $ cargo fmt --all -- --check
 ```
+
+The OpenAI-compatible and Anthropic clients are verified end to end
+against a scripted fake provider, with no network and no model:
+
+```console
+$ cargo build && python scripts/verify_providers.py
+```
+
+`scripts/fake_provider.py` serves the two SSE dialects from a scenario
+file (turns, status codes, CRLF framing, error frames); the harness
+points a throwaway `providers.json` at it and runs the real binary,
+asserting on stdout, stderr and the requests pinchy sent — a plain
+streamed answer, a tool-call round trip through the real tool registry,
+usage counts on the print-mode `[usage]` line, and a server-sent error.
 
 ## License
 
